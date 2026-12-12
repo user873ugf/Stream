@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  formato:
+    name: Formatação
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  build:
+    name: ${{ matrix.nome }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nome: Windows x86_64
+            os: windows-latest
+            alvo: x86_64-pc-windows-msvc
+          - nome: Linux x86_64
+            os: ubuntu-latest
+            alvo: x86_64-unknown-linux-gnu
+          - nome: Linux ARM64
+            os: ubuntu-24.04-arm
+            alvo: aarch64-unknown-linux-gnu
+          - nome: macOS Apple Silicon
+            os: macos-latest
+            alvo: aarch64-apple-darwin
+            macos_min: "11.0"
+          - nome: macOS Intel
+            os: macos-latest
+            alvo: x86_64-apple-darwin
+            macos_min: "10.15"
+            # Compila para Intel num Mac ARM; os testes não rodam porque o runner não é Intel.
+            sem_testes: true
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.alvo }}
+          components: clippy
+
+      - name: Bibliotecas do Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.alvo }}
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --target ${{ matrix.alvo }} -- -D warnings
+
+      - name: Testes
+        if: ${{ !matrix.sem_testes }}
+        run: cargo test --workspace --target ${{ matrix.alvo }}
+
+      - name: Build release
+        run: cargo build --release --workspace --target ${{ matrix.alvo }}
+
+      - name: Guardar o executável
+        uses: actions/upload-artifact@v7
+        with:
+          name: stream-${{ matrix.alvo }}
+          path: |
+            target/${{ matrix.alvo }}/release/stream
+            target/${{ matrix.alvo }}/release/stream.exe
+          if-no-files-found: error
+          retention-days: 7
