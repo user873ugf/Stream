@@ -1,0 +1,11 @@
+[package]
+name = "stream-core"
+description = "Partes comuns do Stream, sem interface (tipos, detecção do sistema)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

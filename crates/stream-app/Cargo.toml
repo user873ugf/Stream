@@ -1,0 +1,20 @@
+[package]
+name = "stream-app"
+description = "App desktop do Stream (interface egui)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+default-run = "stream"
+
+[[bin]]
+name = "stream"
+path = "src/main.rs"
+
+[dependencies]
+stream-core.workspace = true
+eframe.workspace = true
+
+[lints]
+workspace = true
