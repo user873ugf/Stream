@@ -117,7 +117,8 @@ pub struct Perfil {
     pub aviso: Option<String>,
 }
 
-fn pasta() -> Option<PathBuf> {
+/// Pasta do Stream nas configurações do usuário (no Windows, `%APPDATA%\\Stream`).
+pub fn pasta() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {

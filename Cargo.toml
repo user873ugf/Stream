@@ -48,4 +48,6 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = true
+# Tira as informações de depuração, mas deixa os nomes das funções: a pilha de chamadas do
+# erros.log continua legível.
+strip = "debuginfo"
