@@ -1,6 +1,13 @@
 //! Sistemas sem captura nesta versão (Linux e macOS chegam numa fase seguinte).
 
-use crate::{AoChegarQuadro, ErroCaptura, Fonte, FonteId, Opcoes, Quadro};
+use std::marker::PhantomData;
+
+use crate::{AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro};
+
+/// Sem captura neste sistema, nunca é criado.
+pub struct QuadroGpu<'a> {
+    _nunca: PhantomData<&'a ()>,
+}
 
 pub fn suportado() -> bool {
     false
@@ -21,6 +28,7 @@ impl CapturaSistema {
         _fonte: FonteId,
         _opcoes: Opcoes,
         _ao_chegar: AoChegarQuadro,
+        _consumidor: Option<Box<dyn ConsumidorGpu>>,
     ) -> Result<Self, ErroCaptura> {
         Err(ErroCaptura::NaoSuportado)
     }

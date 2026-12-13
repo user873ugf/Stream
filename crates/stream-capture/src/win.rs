@@ -23,12 +23,13 @@ use ::windows::Graphics::SizeInt32;
 use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use ::windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice};
 use ::windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
@@ -50,8 +51,20 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 use ::windows::core::{BOOL, Interface, PWSTR};
 
 use crate::{
-    AoChegarQuadro, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+    AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba,
+    tamanho_reduzido,
 };
+
+/// Quadro na GPU entregue ao [`ConsumidorGpu`]. A textura (BGRA) pertence ao Windows e só vale
+/// durante a chamada: quem precisar dela depois copia para uma textura própria. A parte útil é o
+/// retângulo `largura × altura` a partir do canto superior esquerdo (a textura pode ser maior).
+pub struct QuadroGpu<'a> {
+    pub textura: &'a ID3D11Texture2D,
+    pub largura: u32,
+    pub altura: u32,
+    /// Momento da captura, em unidades de 100 ns (relógio do sistema).
+    pub tempo_100ns: i64,
+}
 
 impl From<::windows::core::Error> for ErroCaptura {
     fn from(e: ::windows::core::Error) -> Self {
@@ -259,6 +272,12 @@ fn nome_do_programa(processo: u32) -> Option<String> {
 struct Compartilhado {
     quadro: Mutex<Option<Quadro>>,
     erro: Mutex<Option<ErroCaptura>>,
+    /// Usado só pela thread do quadro (e por `fechar`).
+    copiador: Mutex<Option<Copiador>>,
+    /// Cópia da prévia, dividida entre a thread do quadro e a interface. A thread do quadro só
+    /// usa `try_lock` aqui: ela pode estar segurando o dispositivo D3D11 (o Windows o trava
+    /// durante o aviso de quadro), e esperar por este mutex travaria as duas threads.
+    leitura: Mutex<Option<Leitura>>,
 }
 
 pub struct CapturaSistema {
@@ -272,6 +291,7 @@ impl CapturaSistema {
         fonte: FonteId,
         opcoes: Opcoes,
         ao_chegar: AoChegarQuadro,
+        consumidor: Option<Box<dyn ConsumidorGpu>>,
     ) -> Result<Self, ErroCaptura> {
         manter_mta();
         let compartilhado = Arc::new(Compartilhado::default());
@@ -284,12 +304,13 @@ impl CapturaSistema {
             .spawn(move || {
                 // SAFETY: inicializa o WinRT nesta thread nova; o resultado "já iniciado" é aceito.
                 let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-                match Sessao::abrir(fonte, opcoes, ao_chegar, comp) {
+                let comp_fechar = Arc::clone(&comp);
+                match Sessao::abrir(fonte, opcoes, ao_chegar, consumidor, comp) {
                     Ok(sessao) => {
                         let _ = pronto_tx.send(Ok(()));
                         // Espera o pedido de parar (ou o dono sumir).
                         let _ = parar_rx.recv();
-                        sessao.fechar();
+                        sessao.fechar(&comp_fechar);
                     }
                     Err(e) => {
                         let _ = pronto_tx.send(Err(e));
@@ -315,7 +336,17 @@ impl CapturaSistema {
     }
 
     pub fn ultimo_quadro(&self) -> Option<Quadro> {
-        travar(&self.compartilhado.quadro).take()
+        let comp = &self.compartilhado;
+        // Com a tela parada não chegam quadros novos: a interface colhe a última cópia.
+        // (Uma instrução separada para soltar o mutex do quadro antes de colher.)
+        let sem_quadro = travar(&comp.quadro).is_none();
+        if sem_quadro
+            && let Ok(mut leitura) = comp.leitura.try_lock()
+            && let Some(leitura) = leitura.as_mut()
+        {
+            let _ = leitura.colher(comp);
+        }
+        travar(&comp.quadro).take()
     }
 
     pub fn erro(&self) -> Option<ErroCaptura> {
@@ -361,6 +392,7 @@ impl Sessao {
         fonte: FonteId,
         opcoes: Opcoes,
         ao_chegar: AoChegarQuadro,
+        consumidor: Option<Box<dyn ConsumidorGpu>>,
         comp: Arc<Compartilhado>,
     ) -> Result<Self, ErroCaptura> {
         if !suportado() {
@@ -380,20 +412,29 @@ impl Sessao {
         let _ = sessao.SetIsCursorCaptureEnabled(opcoes.mostrar_cursor);
         let _ = sessao.SetIsBorderRequired(false);
 
-        let copiador = Mutex::new(Copiador {
+        *travar(&comp.leitura) = Some(Leitura {
             device,
             contexto,
+            textura: None,
+            pendente: None,
+            lado_maximo: opcoes.lado_maximo,
+        });
+        *travar(&comp.copiador) = Some(Copiador {
             d3d,
-            leitura: None,
             tamanho,
             numero: 0,
+            consumidor,
         });
         let comp_quadro = Arc::clone(&comp);
         let avisar = Arc::clone(&ao_chegar);
         let token_quadro = pool.FrameArrived(&TypedEventHandler::new(
             move |pool: ::windows::core::Ref<Direct3D11CaptureFramePool>, _| {
                 if let Some(pool) = pool.as_ref() {
-                    match travar(&copiador).processar(pool, opcoes, &comp_quadro) {
+                    let resultado = match travar(&comp_quadro.copiador).as_mut() {
+                        Some(copiador) => copiador.processar(pool, &comp_quadro),
+                        None => Ok(false),
+                    };
+                    match resultado {
                         Ok(true) => avisar(),
                         Ok(false) => {}
                         Err(e) => {
@@ -422,8 +463,11 @@ impl Sessao {
         })
     }
 
-    fn fechar(self) {
+    fn fechar(self, comp: &Compartilhado) {
         let _ = self.pool.RemoveFrameArrived(self.token_quadro);
+        // Solta o copiador (e o encoder ligado nele) antes de fechar a sessão.
+        drop(travar(&comp.copiador).take());
+        drop(travar(&comp.leitura).take());
         let _ = self.item.RemoveClosed(self.token_fechou);
         let _ = self.sessao.Close();
         let _ = self.pool.Close();
@@ -452,6 +496,22 @@ fn criar_item(fonte: FonteId) -> Result<GraphicsCaptureItem, ErroCaptura> {
 }
 
 fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
+    // Com suporte a vídeo, o encoder usa o mesmo dispositivo (o quadro não sai da GPU).
+    // Placas sem esse suporte ainda capturam; só a codificação na placa fica indisponível.
+    let (device, contexto) =
+        criar_d3d11_com(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| criar_d3d11_com(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+    // O encoder usa o dispositivo em outra thread: liga a proteção multithread do contexto.
+    if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+        // SAFETY: só liga uma opção do dispositivo.
+        let _ = unsafe { multithread.SetMultithreadProtected(true) };
+    }
+    Ok((device, contexto))
+}
+
+fn criar_d3d11_com(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
     let mut device = None;
     let mut contexto = None;
     // SAFETY: ponteiros de saída apontam para Options locais.
@@ -460,7 +520,7 @@ fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -476,28 +536,23 @@ fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
     }
 }
 
-/// Copia cada quadro da GPU para a CPU. Fica dentro de um Mutex no callback de quadro.
+/// Recebe cada quadro na thread do aviso de quadro: entrega ao encoder e pede a cópia da prévia.
 struct Copiador {
-    device: ID3D11Device,
-    contexto: ID3D11DeviceContext,
     d3d: IDirect3DDevice,
-    /// Textura de leitura (STAGING), recriada quando o tamanho muda.
-    leitura: Option<ID3D11Texture2D>,
     tamanho: SizeInt32,
     numero: u64,
+    consumidor: Option<Box<dyn ConsumidorGpu>>,
 }
 
-// SAFETY: o dispositivo D3D11 é multithread (free-threaded) e as texturas e o IDirect3DDevice
-// são objetos COM sem afinidade de thread; o Copiador só é usado dentro de um Mutex, então
-// uma thread por vez mexe no contexto.
+// SAFETY: o IDirect3DDevice e o consumidor (encoder) não têm afinidade de thread, e o
+// Copiador só é usado dentro de um Mutex, uma thread por vez.
 unsafe impl Send for Copiador {}
 
 impl Copiador {
-    /// `Ok(true)` quando guardou um quadro novo para a interface.
+    /// `Ok(true)` quando há quadro novo para a interface (pronto ou a caminho).
     fn processar(
         &mut self,
         pool: &Direct3D11CaptureFramePool,
-        opcoes: Opcoes,
         comp: &Compartilhado,
     ) -> Result<bool, ErroCaptura> {
         // Sem quadro pendente (acontece) não é erro.
@@ -513,12 +568,6 @@ impl Copiador {
             pool.Recreate(&self.d3d, FORMATO, BUFFERS, tamanho)?;
         }
 
-        // A interface ainda não pegou o quadro anterior: pula a cópia (economiza CPU).
-        if travar(&comp.quadro).is_some() {
-            let _ = quadro.Close();
-            return Ok(false);
-        }
-
         let acesso: IDirect3DDxgiInterfaceAccess = quadro.Surface()?.cast()?;
         // SAFETY: a superfície do quadro é uma textura D3D11 do nosso dispositivo.
         let textura: ID3D11Texture2D = unsafe { acesso.GetInterface()? };
@@ -528,33 +577,109 @@ impl Copiador {
 
         let largura = (tamanho.Width.max(1) as u32).min(desc.Width);
         let altura = (tamanho.Height.max(1) as u32).min(desc.Height);
-        let leitura = self.textura_de_leitura(&desc)?;
 
+        // Primeiro o encoder, que recebe todos os quadros direto na GPU.
+        if let Some(consumidor) = &mut self.consumidor {
+            consumidor.quadro(&QuadroGpu {
+                textura: &textura,
+                largura,
+                altura,
+                tempo_100ns: quadro.SystemRelativeTime()?.Duration,
+            });
+        }
+
+        // Prévia: se a interface estiver mexendo na cópia agora, pula este quadro.
+        let mut novo = false;
+        if let Ok(mut leitura) = comp.leitura.try_lock()
+            && let Some(leitura) = leitura.as_mut()
+        {
+            novo = leitura.colher(comp)?;
+            if leitura.pendente.is_none() && travar(&comp.quadro).is_none() {
+                leitura.copiar(&textura, &desc, (largura, altura, self.numero))?;
+                // Avisa a interface mesmo se a cópia ainda não terminou: ela colhe depois.
+                leitura.colher(comp)?;
+                novo = true;
+            }
+        }
+        let _ = quadro.Close();
+        Ok(novo)
+    }
+}
+
+/// Cópia de um quadro para a memória da CPU, sem travar a GPU: a cópia pedida num quadro só é
+/// lida quando já terminou (num quadro seguinte ou quando a interface pede). Esperar por ela
+/// seguraria o dispositivo e atrasaria o encoder.
+struct Leitura {
+    device: ID3D11Device,
+    contexto: ID3D11DeviceContext,
+    /// Textura de leitura (STAGING), recriada quando o tamanho muda.
+    textura: Option<ID3D11Texture2D>,
+    /// Cópia já pedida à GPU e ainda não lida: (largura, altura, número do quadro).
+    pendente: Option<(u32, u32, u64)>,
+    lado_maximo: u32,
+}
+
+impl Leitura {
+    fn copiar(
+        &mut self,
+        origem: &ID3D11Texture2D,
+        desc: &D3D11_TEXTURE2D_DESC,
+        quadro: (u32, u32, u64),
+    ) -> Result<(), ErroCaptura> {
+        let leitura = self.textura_de_leitura(desc)?;
+        // SAFETY: as duas texturas têm o mesmo tamanho e formato.
+        unsafe {
+            self.contexto.CopyResource(&leitura, origem);
+            self.contexto.Flush();
+        }
+        self.pendente = Some(quadro);
+        Ok(())
+    }
+
+    /// Lê a cópia pendente se a GPU já terminou. `Ok(true)` quando guardou um quadro novo.
+    fn colher(&mut self, comp: &Compartilhado) -> Result<bool, ErroCaptura> {
+        let (Some((largura, altura, numero)), Some(leitura)) = (self.pendente, &self.textura)
+        else {
+            return Ok(false);
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
         let mut mapa = D3D11_MAPPED_SUBRESOURCE::default();
-        let (destino_l, destino_a, passo) = tamanho_reduzido(largura, altura, opcoes.lado_maximo);
-        // SAFETY: as duas texturas têm o mesmo tamanho e formato; o mapa é lido só entre
-        // Map e Unmap, dentro do tamanho informado (RowPitch × altura).
+        // SAFETY: `desc` é destino válido; Map sem esperar devolve erro se a cópia não acabou.
+        let mapeado = unsafe {
+            leitura.GetDesc(&mut desc);
+            self.contexto.Map(
+                leitura,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapa),
+            )
+        };
+        match mapeado {
+            Ok(()) => {}
+            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        let (destino_l, destino_a, passo) = tamanho_reduzido(largura, altura, self.lado_maximo);
+        // SAFETY: o mapa é lido só entre Map e Unmap, dentro do tamanho informado
+        // (RowPitch × altura da textura).
         let rgba = unsafe {
-            self.contexto.CopyResource(&leitura, &textura);
-            self.contexto
-                .Map(&leitura, 0, D3D11_MAP_READ, 0, Some(&mut mapa))?;
             let bytes = std::slice::from_raw_parts(
                 mapa.pData as *const u8,
                 mapa.RowPitch as usize * desc.Height as usize,
             );
             let rgba = bgra_para_rgba(bytes, largura, altura, mapa.RowPitch as usize, passo);
-            self.contexto.Unmap(&leitura, 0);
+            self.contexto.Unmap(leitura, 0);
             rgba
         };
-        let _ = quadro.Close();
-
+        self.pendente = None;
         *travar(&comp.quadro) = Some(Quadro {
             largura: destino_l,
             altura: destino_a,
             rgba,
             largura_original: largura,
             altura_original: altura,
-            numero: self.numero,
+            numero,
         });
         Ok(true)
     }
@@ -563,7 +688,7 @@ impl Copiador {
         &mut self,
         origem: &D3D11_TEXTURE2D_DESC,
     ) -> Result<ID3D11Texture2D, ErroCaptura> {
-        if let Some(t) = &self.leitura {
+        if let Some(t) = &self.textura {
             let mut atual = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: `atual` é um destino válido.
             unsafe { t.GetDesc(&mut atual) };
@@ -592,7 +717,7 @@ impl Copiador {
         let textura = textura.ok_or_else(|| {
             ErroCaptura::Sistema("o Direct3D 11 não criou a textura de leitura".into())
         })?;
-        self.leitura = Some(textura.clone());
+        self.textura = Some(textura.clone());
         Ok(textura)
     }
 }

@@ -5,8 +5,8 @@
 //! [`Captura::ultimo_quadro`] entrega o quadro mais recente. Cada sistema tem um módulo
 //! próprio por trás; nesta fase só o Windows (Windows Graphics Capture) está pronto.
 //!
-//! Por enquanto o quadro vem para a memória da CPU já reduzido, para a prévia local.
-//! Quando entrar a codificação, o quadro seguirá direto da GPU para o encoder.
+//! Cada quadro segue por dois caminhos: um [`ConsumidorGpu`] (o encoder) recebe a textura
+//! ainda na memória da GPU, e a prévia local recebe uma cópia reduzida na memória da CPU.
 
 // `unsafe` só é liberado dentro do módulo do sistema (ver Cargo.toml).
 #![deny(unsafe_code)]
@@ -19,11 +19,15 @@ use std::sync::Arc;
 mod win;
 #[cfg(windows)]
 use win as sistema;
+#[cfg(windows)]
+pub use win::QuadroGpu;
 
 #[cfg(not(windows))]
 mod outros;
 #[cfg(not(windows))]
 use outros as sistema;
+#[cfg(not(windows))]
+pub use outros::QuadroGpu;
 
 /// Identifica uma fonte de captura. Os números são os identificadores do sistema
 /// (no Windows, `HMONITOR` e `HWND`) e só valem enquanto o monitor ou a janela existirem.
@@ -97,6 +101,12 @@ impl std::error::Error for ErroCaptura {}
 /// Roda numa thread de captura, então precisa ser rápido.
 pub type AoChegarQuadro = Arc<dyn Fn() + Send + Sync>;
 
+/// Recebe cada quadro capturado ainda na GPU (no Windows, a textura Direct3D 11), antes da
+/// cópia para a prévia. Roda na thread do quadro: deve só enfileirar trabalho na GPU e voltar.
+pub trait ConsumidorGpu: Send {
+    fn quadro(&mut self, quadro: &QuadroGpu<'_>);
+}
+
 /// Opções de uma captura.
 #[derive(Debug, Clone, Copy)]
 pub struct Opcoes {
@@ -138,14 +148,16 @@ pub struct Captura {
 }
 
 impl Captura {
-    /// Começa a capturar `fonte`. `ao_chegar` é chamado a cada quadro novo.
+    /// Começa a capturar `fonte`. `ao_chegar` é chamado a cada quadro novo da prévia, e o
+    /// `consumidor` (se houver) recebe todos os quadros na GPU.
     pub fn iniciar(
         fonte: FonteId,
         opcoes: Opcoes,
         ao_chegar: AoChegarQuadro,
+        consumidor: Option<Box<dyn ConsumidorGpu>>,
     ) -> Result<Self, ErroCaptura> {
         Ok(Self {
-            interna: sistema::CapturaSistema::iniciar(fonte, opcoes, ao_chegar)?,
+            interna: sistema::CapturaSistema::iniciar(fonte, opcoes, ao_chegar, consumidor)?,
         })
     }
 
