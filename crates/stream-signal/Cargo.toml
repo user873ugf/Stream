@@ -1,0 +1,20 @@
+[package]
+name = "stream-signal"
+description = "Servidor de encontro do Stream: junta quem transmite e quem assiste numa sala e repassa mensagens cifradas. Nunca vê o vídeo nem os endereços."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stream-signal"
+path = "src/main.rs"
+
+[dependencies]
+# WebSocket sem TLS: para wss://, ponha um proxy na frente (Caddy, nginx, Cloudflare...).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+serde_json = "1"
+
+[lints]
+workspace = true
