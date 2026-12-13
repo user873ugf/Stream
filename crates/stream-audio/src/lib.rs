@@ -42,9 +42,15 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as sistema;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as sistema;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod outros;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
 use empacotador::Empacotador;
@@ -112,6 +118,8 @@ fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub const MENSAGEM_SEM_SOM: &str = if cfg!(target_os = "linux") {
     "o som não abriu: faltam os plugins de som do GStreamer (pacotes gstreamer1.0-pulseaudio ou \
      gstreamer1.0-pipewire)"
+} else if cfg!(target_os = "macos") {
+    "o som precisa do macOS 13 (Ventura) ou mais novo"
 } else {
     "o som não funciona neste sistema"
 };

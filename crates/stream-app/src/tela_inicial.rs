@@ -25,7 +25,7 @@ pub struct TelaInicial {
     transmitir: Option<Transmitir>,
     /// Aberta quando o usuário clica em Assistir.
     assistir: Option<Assistir>,
-    /// Janela do app (no Windows, o `HWND`), para escondê-la da captura.
+    /// Janela do app (no Windows, o `HWND`; no macOS, o `NSView`), para escondê-la da captura.
     janela: Option<isize>,
     /// Última escolha de esconder da captura aplicada na janela, e o resultado.
     esconder_aplicado: Option<bool>,
@@ -63,10 +63,11 @@ impl TelaInicial {
     }
 }
 
-/// Identificador nativo da janela principal (só no Windows).
+/// Identificador nativo da janela principal: o `HWND` no Windows, o `NSView` no macOS.
 fn janela_nativa(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        RawWindowHandle::AppKit(appkit) => Some(appkit.ns_view.as_ptr() as isize),
         _ => None,
     }
 }

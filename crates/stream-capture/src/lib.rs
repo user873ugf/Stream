@@ -30,11 +30,19 @@ use linux as sistema;
 #[cfg(target_os = "linux")]
 pub use linux::QuadroGpu;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod mac;
+#[cfg(target_os = "macos")]
+use mac as sistema;
+#[cfg(target_os = "macos")]
+pub use mac::QuadroGpu;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod outros;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub use outros::QuadroGpu;
 
 /// Identifica uma fonte de captura. Os números são os identificadores do sistema
@@ -341,6 +349,9 @@ mod testes {
             } else if let Ok(fontes) = fontes {
                 assert!(!fontes.is_empty());
             }
+        } else if cfg!(target_os = "macos") {
+            // No servidor de CI não há permissão de gravação de tela: basta não travar.
+            let _ = fontes;
         } else {
             assert_eq!(fontes, Err(ErroCaptura::NaoSuportado));
         }

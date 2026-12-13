@@ -253,6 +253,11 @@ impl Configuracoes {
              Desligado, quem assiste vê o Stream, e a prévia de um monitor mostra a prévia \
              dentro dela.",
         );
+        if cfg!(target_os = "macos") {
+            ui.weak(
+                "No Mac, a transmissão do Stream nunca mostra o Stream. Nos outros programas                  depende da versão do macOS: a partir do macOS 15 alguns (como o OBS) podem                  continuar vendo a janela.",
+            );
+        }
         match &self.janela_na_captura {
             Some(Ok(JanelaNaCaptura::Preta)) => {
                 ui.colored_label(

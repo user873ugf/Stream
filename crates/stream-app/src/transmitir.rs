@@ -292,6 +292,8 @@ impl Transmitir {
                 ui.label("A captura de tela não funciona neste sistema.");
                 ui.weak(if cfg!(target_os = "linux") {
                     "No Linux ela precisa de uma sessão gráfica (X11 ou Wayland) e do GStreamer."
+                } else if cfg!(target_os = "macos") {
+                    "No Mac ela precisa do macOS 12.3 ou mais novo."
                 } else {
                     "O Stream captura a tela no Windows, no Linux e no macOS."
                 });
@@ -1061,14 +1063,21 @@ fn proximo_arquivo_de_teste() -> std::io::Result<PathBuf> {
     }
 }
 
-/// Abre o Explorador de Arquivos com o arquivo selecionado.
+/// Abre a pasta do arquivo (no Windows e no Mac, com o arquivo selecionado).
 fn abrir_pasta_com(caminho: &std::path::Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer")
         .arg(format!("/select,{}", caminho.display()))
         .spawn();
-    #[cfg(not(windows))]
-    let _ = caminho;
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg("-R")
+        .arg(caminho)
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Some(pasta) = caminho.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(pasta).spawn();
+    }
 }
 
 /// "a janela fechou" → "A janela fechou."
