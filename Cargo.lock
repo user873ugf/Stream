@@ -3029,6 +3029,14 @@ name = "stream-core"
 version = "0.1.0"
 
 [[package]]
+name = "stream-encode"
+version = "0.1.0"
+dependencies = [
+ "stream-capture",
+ "windows",
+]
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
