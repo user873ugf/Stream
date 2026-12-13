@@ -21,7 +21,7 @@ pub struct Assistir {
     /// Erro ao conectar ou motivo do fim da última conexão.
     aviso: Option<String>,
     tela_cheia: bool,
-    /// Volume do som (0 a 1), guardado entre conexões.
+    /// Volume do som (0 a 5 = 500 %), guardado entre conexões e no perfil.
     volume: f32,
     mudo: bool,
 }
@@ -41,13 +41,14 @@ struct Conexao {
 
 impl Assistir {
     pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
+        let volume = f32::from(perfil.borrow().configuracoes.volume_ao_assistir) / 100.0;
         Self {
             perfil,
             convite: String::new(),
             conexao: None,
             aviso: None,
             tela_cheia: false,
-            volume: 1.0,
+            volume: volume.clamp(0.0, stream_audio::GANHO_MAXIMO),
             mudo: false,
         }
     }
@@ -227,14 +228,29 @@ impl Assistir {
                     self.mudo = !self.mudo;
                     mudou = true;
                 }
-                mudou |= ui
+                let resposta = ui
                     .add(
-                        egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                        egui::Slider::new(&mut self.volume, 0.0..=stream_audio::GANHO_MAXIMO)
                             .show_value(false)
                             .trailing_fill(true),
                     )
-                    .on_hover_text("Volume do som da transmissão")
-                    .changed();
+                    .on_hover_text(
+                        "Volume do som da transmissão, até 500 %. Acima de 100 % um limitador \
+                         evita estourar.",
+                    );
+                mudou |= resposta.changed();
+                let porcento = (self.volume * 100.0).round();
+                if porcento > 100.0 {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("{porcento:.0} %"));
+                } else {
+                    ui.weak(format!("{porcento:.0} %"));
+                }
+                // Lembra o volume ao soltar o controle (não a cada passo do arraste).
+                if resposta.drag_stopped() || (resposta.changed() && !resposta.dragged()) {
+                    let mut perfil = self.perfil.borrow_mut();
+                    perfil.configuracoes.volume_ao_assistir = porcento as u16;
+                    perfil.salvar_configuracoes();
+                }
                 if mudou && let Some(conexao) = &self.conexao {
                     conexao.reprodutor.definir_volume(self.volume_efetivo());
                 }

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use opus_pure::OpusDecoder;
 
 mod empacotador;
+mod ganho;
 mod sincronia;
 
 #[cfg(windows)]
@@ -37,6 +38,7 @@ mod outros;
 use outros as sistema;
 
 use empacotador::Empacotador;
+pub use ganho::{GANHO_MAXIMO, LIMIAR, Limitador};
 use sincronia::{Fila, Sincronia, amostra_de};
 
 /// Amostras por segundo em cada canal (o Windows converte o som do PC para isto).
@@ -134,6 +136,8 @@ pub struct EstadoCaptura {
 pub(crate) struct Controle {
     pub parar: AtomicBool,
     pub estado: Mutex<EstadoCaptura>,
+    /// Ganho do som enviado (f32 em bits), de 1 a [`GANHO_MAXIMO`].
+    ganho: AtomicU32,
 }
 
 /// Captura de som em andamento (numa thread própria). Para ao ser descartada.
@@ -166,20 +170,27 @@ impl CapturaDeSom {
         let controle = Arc::new(Controle {
             parar: AtomicBool::new(false),
             estado: Mutex::new(EstadoCaptura::default()),
+            ganho: AtomicU32::new(1.0f32.to_bits()),
         });
         let c = Arc::clone(&controle);
         let thread = thread::Builder::new()
             .name("captura-de-som".into())
             .spawn(move || {
                 let mut nivel = Nivel::default();
+                let mut limitador = Limitador::novo();
+                let mut com_ganho: Vec<f32> = Vec::new();
                 let mut entregar = |p: PacoteDeAudio| {
                     travar(&c.estado).pacotes += 1;
                     destino(p);
                 };
                 let resultado =
                     sistema::capturar(fonte, &c, &mut |amostras, tempo, interrompido| {
-                        empacotador.bloco(amostras, tempo, interrompido, &mut entregar);
-                        travar(&c.estado).nivel = nivel.medir(amostras);
+                        com_ganho.clear();
+                        com_ganho.extend_from_slice(amostras);
+                        let ganho = f32::from_bits(c.ganho.load(Ordering::Relaxed));
+                        limitador.processar(&mut com_ganho, ganho);
+                        empacotador.bloco(&com_ganho, tempo, interrompido, &mut entregar);
+                        travar(&c.estado).nivel = nivel.medir(&com_ganho);
                     });
                 empacotador.fechar(&mut entregar);
                 if let Err(erro) = resultado {
@@ -197,6 +208,15 @@ impl CapturaDeSom {
 
     pub fn estado(&self) -> EstadoCaptura {
         travar(&self.controle.estado).clone()
+    }
+
+    /// Ganho do som enviado, de 1 (100 %) a [`GANHO_MAXIMO`] (500 %), com limitador para não
+    /// estourar. Pode mudar com a captura rodando.
+    pub fn definir_ganho(&self, ganho: f32) {
+        let ganho = if ganho.is_finite() { ganho } else { 1.0 };
+        self.controle
+            .ganho
+            .store(ganho.clamp(1.0, GANHO_MAXIMO).to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -249,8 +269,9 @@ pub(crate) struct Comum {
     fila: Mutex<Fila>,
     decodificador: Mutex<Option<OpusDecoder>>,
     pcm: Mutex<Vec<f32>>,
-    /// Volume (f32 em bits), de 0 a 1.
+    /// Volume (f32 em bits), de 0 a [`GANHO_MAXIMO`].
     volume: AtomicU32,
+    limitador: Mutex<Limitador>,
     pub parar: AtomicBool,
     estado: Mutex<EstadoReproducao>,
     ultimo_som: Mutex<Option<Instant>>,
@@ -265,6 +286,7 @@ impl Comum {
             decodificador: Mutex::new(OpusDecoder::new(TAXA as i32, CANAIS).ok()),
             pcm: Mutex::new(vec![0.0; MAXIMO_POR_PACOTE * CANAIS]),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            limitador: Mutex::new(Limitador::novo()),
             parar: AtomicBool::new(false),
             estado: Mutex::new(EstadoReproducao::default()),
             ultimo_som: Mutex::new(None),
@@ -293,9 +315,7 @@ impl Comum {
             .map(amostra_de);
         travar(&self.fila).ler(saida, alvo);
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
-        if volume < 1.0 {
-            saida.iter_mut().for_each(|x| *x *= volume);
-        }
+        travar(&self.limitador).processar(saida, volume);
         let nivel = travar(&self.nivel).medir(saida);
         travar(&self.estado).nivel = nivel;
     }
@@ -339,11 +359,12 @@ impl Reprodutor {
         travar(&self.comum.sincronia).video_chegou(tempo_100ns, chegada);
     }
 
-    /// Volume de 0 (mudo) a 1.
+    /// Volume de 0 (mudo) a [`GANHO_MAXIMO`] (500 %); acima de 1 um limitador evita estourar.
     pub fn definir_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() { volume } else { 1.0 };
         self.comum
             .volume
-            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            .store(volume.clamp(0.0, GANHO_MAXIMO).to_bits(), Ordering::Relaxed);
     }
 
     pub fn estado(&self) -> EstadoReproducao {
@@ -405,6 +426,14 @@ mod testes {
         let pico = saida.iter().fold(0.0f32, |m, x| m.max(x.abs()));
         assert!(pico > 0.3, "pico {pico}");
         assert!(travar(&comum.estado).nivel > 0.3);
+        // Volume 500 %: bem mais alto, mas sem passar do limiar.
+        comum.volume.store(5.0f32.to_bits(), Ordering::Relaxed);
+        comum.preencher(&mut saida, zero + Duration::from_millis(200));
+        let alto = saida.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(
+            alto > pico && alto <= LIMIAR,
+            "pico {pico}, com 500 % {alto}"
+        );
         // Volume zero: silêncio.
         comum.volume.store(0.0f32.to_bits(), Ordering::Relaxed);
         comum.preencher(&mut saida, zero + Duration::from_millis(200));

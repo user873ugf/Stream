@@ -3,17 +3,24 @@
 //! `cargo run -p stream-audio --example som [pid]`
 //!
 //! Lista os aplicativos com som, captura 5 s do PC inteiro e 5 s de um aplicativo (o pid dado ou o
-//! primeiro que estiver tocando) mostrando o estado a cada 0,5 s, e depois abre e fecha capturas
+//! primeiro que estiver tocando) mostrando o estado a cada 0,5 s, 3 s do PC inteiro com ganho de 500 %
+//! (o nível tem que ficar abaixo de 1), e depois abre e fecha capturas
 //! seguidas, como na troca de fonte da tela de transmitir. Deixe algum som tocando.
 
 use std::time::{Duration, Instant};
 
 use stream_audio::{CapturaDeSom, FonteDeSom, listar_aplicativos};
 
-fn acompanhar(fonte: FonteDeSom, segundos: u64) {
-    println!("--- {fonte:?} por {segundos} s");
+fn acompanhar(fonte: FonteDeSom, segundos: u64, ganho: f32) {
+    println!(
+        "--- {fonte:?} por {segundos} s, ganho {:.0} %",
+        ganho * 100.0
+    );
     let captura = match CapturaDeSom::iniciar(fonte, Box::new(|_| {})) {
-        Ok(c) => c,
+        Ok(c) => {
+            c.definir_ganho(ganho);
+            c
+        }
         Err(e) => {
             println!("não começou: {e}");
             return;
@@ -48,9 +55,10 @@ fn main() {
         .and_then(|a| a.parse().ok())
         .or_else(|| apps.iter().find(|a| a.tocando).map(|a| a.pid));
 
-    acompanhar(FonteDeSom::PcInteiro, 5);
+    acompanhar(FonteDeSom::PcInteiro, 5, 1.0);
+    acompanhar(FonteDeSom::PcInteiro, 3, 5.0);
     if let Some(pid) = pid {
-        acompanhar(FonteDeSom::Aplicativo { pid }, 5);
+        acompanhar(FonteDeSom::Aplicativo { pid }, 5, 1.0);
     }
 
     println!("--- abrindo e fechando capturas seguidas");

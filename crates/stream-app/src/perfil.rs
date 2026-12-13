@@ -31,6 +31,10 @@ pub struct Configuracoes {
     pub servidor_proprio: String,
     pub relays: Vec<String>,
     pub usar_stun: bool,
+    /// Ganho do som enviado, em % (100 a 500).
+    pub ganho_do_som: u16,
+    /// Volume de quem assiste, em % (0 a 500).
+    pub volume_ao_assistir: u16,
 }
 
 impl Default for Configuracoes {
@@ -44,6 +48,8 @@ impl Default for Configuracoes {
             servidor_proprio: String::new(),
             relays: RELAYS_PADRAO.iter().map(|r| r.to_string()).collect(),
             usar_stun: true,
+            ganho_do_som: 100,
+            volume_ao_assistir: 100,
         }
     }
 }

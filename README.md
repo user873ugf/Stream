@@ -129,7 +129,10 @@ cargo test -p stream-net --test internet -- --ignored --nocapture
    outro aplicativo que esteja com som aberto (🔊 = tocando agora). Ao escolher um monitor, o automático é
    o PC inteiro.
 3. Abra a transmissão e conecte a segunda janela como acima. Na linha de cima de quem assiste aparece
-   "som sincronizado (espera ... ms)". O botão 🔊 e a barra ao lado mudam o volume.
+   "som sincronizado (espera ... ms)". O botão 🔊 e a barra ao lado mudam o volume, de 0 % a 500 %.
+   Quem transmite também pode aumentar o som enviado em **Ganho** (100 % a 500 %), sem mexer no volume do
+   PC. Acima de 100 %, dos dois lados, um limitador abaixa só os picos para o som não estourar. O ganho e o
+   volume ficam guardados para a próxima vez.
 4. Para conferir a sincronia: abra um vídeo com batidas ou alguém falando e veja se o som bate com a imagem
    na janela que assiste. Com o som "só do jogo", notificações e o Discord não vão para quem assiste.
 

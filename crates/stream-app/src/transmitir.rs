@@ -78,11 +78,15 @@ pub struct Transmitir {
     /// Fonte que a captura de som atual tentou abrir (mesmo que tenha dado erro).
     som_aberto: Option<FonteDeSom>,
     erro_som: Option<String>,
+    /// Ganho do som enviado (1 a 5 = 100 % a 500 %), guardado no perfil.
+    ganho_som: f32,
 }
 
 impl Transmitir {
     pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
+        let ganho_som = f32::from(perfil.borrow().configuracoes.ganho_do_som) / 100.0;
         Self {
+            ganho_som: ganho_som.clamp(1.0, stream_audio::GANHO_MAXIMO),
             perfil,
             fontes: stream_capture::listar_fontes(),
             atual: None,
@@ -580,7 +584,11 @@ impl Transmitir {
             }
         });
         match CapturaDeSom::iniciar(fonte, destino) {
-            Ok(captura) => self.captura_som = Some(captura),
+            Ok(captura) => {
+                // O ganho escolhido continua valendo ao trocar de fonte.
+                captura.definir_ganho(self.ganho_som);
+                self.captura_som = Some(captura);
+            }
             Err(e) => self.erro_som = Some(e.to_string()),
         }
     }
@@ -648,6 +656,35 @@ impl Transmitir {
                     }
                 });
             abriu = resposta.response.clicked();
+            ui.label("Ganho:");
+            let ganho = ui
+                .add(
+                    egui::Slider::new(&mut self.ganho_som, 1.0..=stream_audio::GANHO_MAXIMO)
+                        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                        .custom_parser(|t| {
+                            t.trim()
+                                .trim_end_matches('%')
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .map(|v| v / 100.0)
+                        }),
+                )
+                .on_hover_text(
+                    "Aumenta o som enviado sem mudar o volume do seu PC. Um limitador evita \
+                     estourar.",
+                );
+            if ganho.changed()
+                && let Some(captura) = &self.captura_som
+            {
+                captura.definir_ganho(self.ganho_som);
+            }
+            // Lembra o ganho ao soltar o controle (não a cada passo do arraste).
+            if ganho.drag_stopped() || (ganho.changed() && !ganho.dragged()) {
+                let mut perfil = self.perfil.borrow_mut();
+                perfil.configuracoes.ganho_do_som = (self.ganho_som * 100.0).round() as u16;
+                perfil.salvar_configuracoes();
+            }
             match (&self.captura_som, &self.erro_som) {
                 (_, Some(erro)) => {
                     ui.colored_label(ui.visuals().warn_fg_color, primeira_maiuscula(erro));
