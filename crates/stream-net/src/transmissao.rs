@@ -1,5 +1,5 @@
 //! Lado de quem transmite: abre a sala do convite, mostra quem pediu para entrar (sala de
-//! espera) e, para cada pessoa aceita, abre uma sessão WebRTC direta e manda o vídeo.
+//! espera) e, para cada pessoa aceita, abre uma sessão WebRTC direta e manda o vídeo e o som.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -18,7 +18,7 @@ use crate::encontro::{Canal, SituacaoEncontro};
 use crate::sessao::{
     self, Compartilhado, Entrada, EstadoSessao, Papel, Sessao, Sockets, TAMANHO_DA_FILA, travar,
 };
-use crate::{ConfigConexao, ErroRede, MAX_ESPECTADORES, Pessoa, Quadro};
+use crate::{ConfigConexao, ErroRede, MAX_ESPECTADORES, Pessoa, Quadro, Som};
 
 /// Quanto esperar a resposta de quem foi aceito.
 const PRAZO_DA_NEGOCIACAO: Duration = Duration::from_secs(60);
@@ -246,6 +246,14 @@ impl Emissor {
         }
     }
 
+    /// Entrega um pacote de som a cada sessão, sem esperar (chamado pela thread do som).
+    pub fn enviar_som(&self, som: &Som) {
+        let sessoes = travar(&self.0.sessoes);
+        for s in sessoes.iter() {
+            sessao::entregar_som(&s.fila, som.clone());
+        }
+    }
+
     /// Há alguém conectado (para não gastar tempo copiando quadros à toa).
     pub fn tem_espectadores(&self) -> bool {
         !travar(&self.0.sessoes).is_empty()
@@ -272,6 +280,7 @@ struct Negociacao {
     recebe: Receiver<Entrada>,
     pendente: SdpPendingOffer,
     mid: Mid,
+    mid_som: Mid,
     efemera: Efemera,
     chave: cripto::ChaveDoPar,
     /// O aceite já selado, para mandar de novo se o pedido se repetir.
@@ -482,6 +491,7 @@ impl Anfitriao {
         let sockets = Sockets::abrir(&mut rtc, &fila, self.config.usar_stun)?;
         let mut mudanca = rtc.sdp_api();
         let mid = mudanca.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+        let mid_som = mudanca.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
         let (oferta, pendente) = mudanca
             .apply()
             .ok_or_else(|| ErroRede("não deu para montar a oferta".into()))?;
@@ -511,6 +521,7 @@ impl Anfitriao {
             recebe,
             pendente,
             mid,
+            mid_som,
             efemera,
             chave,
             aceito,
@@ -548,8 +559,8 @@ impl Anfitriao {
             pedido_chave: Arc::clone(&self.interno.pedido_chave),
             perdeu_quadro: Arc::clone(&perdeu_quadro),
         };
-        let sessao =
-            Sessao::nova(n.rtc, n.sockets, papel, Arc::clone(&estado)).com_midia_de_envio(n.mid);
+        let sessao = Sessao::nova(n.rtc, n.sockets, papel, Arc::clone(&estado))
+            .com_midias_de_envio(n.mid, n.mid_som);
         let recebe = n.recebe;
         let Ok(thread) = thread::Builder::new()
             .name("sessao".into())

@@ -10,6 +10,7 @@ Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
 | `crates/stream-app` | O app com interface (egui sobre wgpu). Gera o executável `stream`. |
 | `crates/stream-core` | Partes comuns sem interface. Codificação e rede entram aqui nas próximas fases. |
 | `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows pronto (Windows Graphics Capture); Linux e macOS numa fase seguinte. |
+| `crates/stream-audio` | Som: captura de um aplicativo só ou do PC inteiro (WASAPI), Opus em Rust puro e reprodução sincronizada com a imagem. Windows pronto; nada é gravado. |
 | `crates/stream-encode` | Codificação H.264 no encoder de hardware da placa de vídeo (NVENC, AMF ou Quick Sync, pelo Media Foundation), sem o quadro sair da GPU. Grava clipes .mp4 de teste. |
 | `crates/stream-net` | Rede: convite curto, sala de espera, identidade e conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE com STUN, DTLS-SRTP). |
 | `crates/stream-signal` | Servidor de encontro (opcional): junta quem transmite e quem assiste e repassa mensagens cifradas. Protocolo em `crates/stream-signal/PROTOCOLO.md`. |
@@ -46,7 +47,8 @@ A primeira vez demora alguns minutos (baixa e compila as dependências). Depois 
 
 Abaixo da prévia fica a linha **Envio**: o encoder da sua placa de vídeo (por exemplo "NVIDIA H.264 Encoder
 MFT"), o tamanho do vídeo, os quadros por segundo e a taxa de bits. Com a tela parada a taxa cai, o que é
-normal. Em **Envio** dá para escolher 720p, 1080p, 1440p ou Original. O botão **Gravar 10 s de teste** salva o
+normal. Em **Envio** dá para escolher 720p, 1080p, 1440p, 4K (2160p) ou Original (o tamanho da tela, até 4K). O vídeo
+nunca sai maior que a tela: com uma tela menor que a opção escolhida, ele sai do tamanho da tela. O botão **Gravar 10 s de teste** salva o
 vídeo codificado em `Vídeos\Stream\teste-1.mp4` (depois `teste-2.mp4`...); **Abrir pasta** mostra o arquivo.
 Esse botão é só para testar: ele aparece apenas no `cargo run` (build de desenvolvimento) e some na versão de
 lançamento (`cargo build --release`). O app final não grava nada.
@@ -116,8 +118,38 @@ pela internet de verdade, usando os relays Nostr e STUN:
 cargo run --example ponta_a_ponta -- 8
 ```
 
+O primeiro envia em 1080p; para medir outra resolução, antes rode `$env:STREAM_ENVIO = "4k"` (ou `720p`,
+`1440p`, `original`). No fim ele mostra os quadros por segundo enviados e decodificados.
+
 ```powershell
 cargo test -p stream-net --test internet -- --ignored --nocapture
+```
+
+### Testar o som
+
+1. Abra um jogo ou um vídeo com som (por exemplo, no navegador) e deixe tocando.
+2. Na janela que transmite, escolha a **janela** do jogo. A linha **Som** mostra "Automático: só jogo.exe"
+   e uma barrinha que mexe com o volume. Nessa lista dá para trocar para **PC inteiro**, **Sem som** ou
+   outro aplicativo que esteja com som aberto (🔊 = tocando agora). Ao escolher um monitor, o automático é
+   o PC inteiro.
+3. Abra a transmissão e conecte a segunda janela como acima. Na linha de cima de quem assiste aparece
+   "som sincronizado (espera ... ms)". O botão 🔊 e a barra ao lado mudam o volume, de 0 % a 500 %.
+   Quem transmite também pode aumentar o som enviado em **Ganho** (100 % a 500 %), sem mexer no volume do
+   PC. Acima de 100 %, dos dois lados, um limitador abaixa só os picos para o som não estourar. O ganho e o
+   volume ficam guardados para a próxima vez.
+4. Para conferir a sincronia: abra um vídeo com batidas ou alguém falando e veja se o som bate com a imagem
+   na janela que assiste. Com o som "só do jogo", notificações e o Discord não vão para quem assiste.
+
+O som de um aplicativo só precisa do Windows 10 versão 2004 ou mais novo; em versões antigas fica só o PC
+inteiro. No mesmo PC, o "PC inteiro" já deixa de fora o som do próprio Stream (senão quem assiste no mesmo PC
+ouviria eco); use fones se for testar o som do PC inteiro com uma versão antiga do Windows.
+
+Para testar só a captura de som, sem interface: com algo tocando, o exemplo abaixo lista os aplicativos com
+som, mostra 5 s do PC inteiro e 5 s de um aplicativo (o número de processo dado ou o primeiro que estiver
+tocando) e depois abre e fecha capturas seguidas, como na troca de fonte.
+
+```powershell
+cargo run -p stream-audio --example som
 ```
 
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
@@ -149,4 +181,5 @@ O desenvolvimento segue fases, cada uma num branch com pull request para revisã
 A fase 1 fez o esqueleto. A fase 2 fez a captura de monitor e janela no Windows com prévia local e a
 codificação H.264 na placa de vídeo. A fase 3 fez a transmissão direta e cifrada entre dois PCs (WebRTC) e o
 visualizador com decodificação na placa. A fase 4 trouxe o convite sem IP, o encontro por servidor ou
-descentralizado (Nostr), a sala de espera, a identidade e o STUN.
+descentralizado (Nostr), a sala de espera, a identidade e o STUN. A fase 5 trouxe o som: de um aplicativo só
+ou do PC inteiro, cifrado na mesma conexão e sincronizado com a imagem.

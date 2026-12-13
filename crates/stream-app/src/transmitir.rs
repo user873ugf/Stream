@@ -1,5 +1,6 @@
 //! Tela "Transmitir": escolher o monitor ou a janela, ver a prévia ao vivo, conferir o vídeo
-//! codificado pela placa de vídeo e abrir a transmissão para os amigos assistirem.
+//! codificado pela placa de vídeo, escolher o som (um aplicativo só ou o PC inteiro) e abrir a
+//! transmissão para os amigos assistirem.
 //!
 //! A transmissão (convite, sala de espera e quem está assistindo) continua aberta ao trocar de
 //! fonte ou de resolução: o encoder novo passa a mandar os quadros para as mesmas pessoas.
@@ -11,14 +12,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use stream_audio::{AppComSom, CapturaDeSom, FonteDeSom, PacoteDeAudio};
 use stream_capture::{Captura, ErroCaptura, Fonte, FonteId, Opcoes};
 use stream_encode::{Config, GravadorMp4, Painel, Resolucao};
-use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Transmissao};
+use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Som, Transmissao};
 
 use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
 
 /// Duração do clipe de teste.
 const SEGUNDOS_DE_TESTE: f64 = 10.0;
+
+/// De onde vem o som, como escolhido na tela.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EscolhaDeSom {
+    /// Janela: só o aplicativo dela (se o Windows permitir). Monitor: o PC inteiro.
+    Automatico,
+    PcInteiro,
+    Aplicativo {
+        pid: u32,
+        nome: String,
+    },
+    Nenhum,
+}
 
 /// O que a tela pede para o app fazer depois de desenhar.
 pub enum Acao {
@@ -56,11 +71,22 @@ pub struct Transmitir {
     erro_transmissao: Option<String>,
     /// Taxa de envio de cada pessoa.
     medidas_espectadores: Vec<(u64, MedidaDeTaxa)>,
+    escolha_som: EscolhaDeSom,
+    /// Aplicativos com som, para a lista de escolha.
+    apps_com_som: Vec<AppComSom>,
+    captura_som: Option<CapturaDeSom>,
+    /// Fonte que a captura de som atual tentou abrir (mesmo que tenha dado erro).
+    som_aberto: Option<FonteDeSom>,
+    erro_som: Option<String>,
+    /// Ganho do som enviado (1 a 5 = 100 % a 500 %), guardado no perfil.
+    ganho_som: f32,
 }
 
 impl Transmitir {
     pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
+        let ganho_som = f32::from(perfil.borrow().configuracoes.ganho_do_som) / 100.0;
         Self {
+            ganho_som: ganho_som.clamp(1.0, stream_audio::GANHO_MAXIMO),
             perfil,
             fontes: stream_capture::listar_fontes(),
             atual: None,
@@ -80,11 +106,17 @@ impl Transmitir {
             emissor: Arc::new(Mutex::new(None)),
             erro_transmissao: None,
             medidas_espectadores: Vec::new(),
+            escolha_som: EscolhaDeSom::Automatico,
+            apps_com_som: stream_audio::listar_aplicativos().unwrap_or_default(),
+            captura_som: None,
+            som_aberto: None,
+            erro_som: None,
         }
     }
 
     fn atualizar_lista(&mut self) {
         self.fontes = stream_capture::listar_fontes();
+        self.apps_com_som = stream_audio::listar_aplicativos().unwrap_or_default();
     }
 
     fn iniciar(&mut self, ctx: &egui::Context, fonte: &Fonte) {
@@ -140,6 +172,9 @@ impl Transmitir {
 
     fn parar_captura(&mut self) {
         self.terminar_clipe();
+        self.captura_som = None;
+        self.som_aberto = None;
+        self.erro_som = None;
         self.captura = None;
         self.painel = None;
         self.medida = MedidaDoEncoder::default();
@@ -192,6 +227,7 @@ impl Transmitir {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Acao {
         let ctx = ui.ctx().clone();
         self.receber_quadro(&ctx);
+        self.atualizar_som();
         // Alguém entrou ou perdeu pacotes: o próximo quadro sai como quadro-chave.
         if let (Some(transmissao), Some(painel)) = (&self.transmissao, &self.painel)
             && transmissao.quadro_chave_pedido()
@@ -313,6 +349,7 @@ impl Transmitir {
         });
         ui.add_space(4.0);
         self.area_do_envio(ui, &fonte);
+        self.area_do_som(ui);
         ui.add_space(4.0);
         ui.separator();
         self.area_da_transmissao(ui);
@@ -388,6 +425,19 @@ impl Transmitir {
                 ui.weak("Abrindo o encoder da placa de vídeo…");
             }
         });
+        // Fonte menor que a resolução escolhida: o vídeo não é aumentado.
+        let (largura, altura) = self.resolucao;
+        let (caixa_l, caixa_a) = self.resolucao_envio.caixa();
+        if self.resolucao_envio != Resolucao::Original
+            && largura > 0
+            && largura < caixa_l
+            && altura < caixa_a
+        {
+            ui.weak(format!(
+                "Sua tela tem {largura} × {altura}; o vídeo sai nesse tamanho (não dá para aumentar \
+                 além da tela)."
+            ));
+        }
 
         // O clipe de teste é só ferramenta de desenvolvimento: o app final não grava nada.
         // Some na versão de lançamento (`cargo build --release`).
@@ -494,6 +544,194 @@ impl Transmitir {
 }
 
 impl Transmitir {
+    /// Aplicativo da janela em captura, se for uma janela.
+    fn app_da_janela(&self) -> Option<(u32, String)> {
+        match self.atual.as_ref()?.id {
+            FonteId::Janela(janela) => stream_audio::processo_da_janela(janela),
+            FonteId::Monitor(_) => None,
+        }
+    }
+
+    /// De onde o som deve vir agora (`None`: sem som ou sem captura).
+    fn fonte_de_som(&self) -> Option<FonteDeSom> {
+        self.atual.as_ref()?;
+        match &self.escolha_som {
+            EscolhaDeSom::Nenhum => None,
+            EscolhaDeSom::PcInteiro => Some(FonteDeSom::PcInteiro),
+            EscolhaDeSom::Aplicativo { pid, .. } => Some(FonteDeSom::Aplicativo { pid: *pid }),
+            EscolhaDeSom::Automatico => Some(match self.app_da_janela() {
+                Some((pid, _)) if stream_audio::suporta_som_de_aplicativo() => {
+                    FonteDeSom::Aplicativo { pid }
+                }
+                _ => FonteDeSom::PcInteiro,
+            }),
+        }
+    }
+
+    /// Abre, troca ou fecha a captura de som conforme a escolha e a fonte de vídeo.
+    fn atualizar_som(&mut self) {
+        let desejada = if stream_audio::suportado() {
+            self.fonte_de_som()
+        } else {
+            None
+        };
+        if desejada == self.som_aberto {
+            return;
+        }
+        self.captura_som = None;
+        self.erro_som = None;
+        self.som_aberto = desejada;
+        let Some(fonte) = desejada else {
+            return;
+        };
+        // Cada pacote de som vai para quem está assistindo, pela mesma conexão do vídeo.
+        let emissor = Arc::clone(&self.emissor);
+        let destino = Box::new(move |pacote: PacoteDeAudio| {
+            if let Some(emissor) = travar(&emissor).as_ref()
+                && emissor.tem_espectadores()
+            {
+                emissor.enviar_som(&Som {
+                    dados: pacote.dados.into(),
+                    tempo_100ns: pacote.tempo_100ns,
+                });
+            }
+        });
+        match CapturaDeSom::iniciar(fonte, destino) {
+            Ok(captura) => {
+                // O ganho escolhido continua valendo ao trocar de fonte.
+                captura.definir_ganho(self.ganho_som);
+                self.captura_som = Some(captura);
+            }
+            Err(e) => self.erro_som = Some(e.to_string()),
+        }
+    }
+
+    fn texto_da_escolha(&self, escolha: &EscolhaDeSom) -> String {
+        match escolha {
+            EscolhaDeSom::Automatico => match self.app_da_janela() {
+                Some((_, nome)) if stream_audio::suporta_som_de_aplicativo() => {
+                    format!("Automático: só {nome}")
+                }
+                _ => "Automático: PC inteiro".into(),
+            },
+            EscolhaDeSom::PcInteiro => "PC inteiro".into(),
+            EscolhaDeSom::Aplicativo { nome, .. } => format!("Só {nome}"),
+            EscolhaDeSom::Nenhum => "Sem som".into(),
+        }
+    }
+
+    /// Linha "Som:": de onde vem o som e se ele está chegando.
+    fn area_do_som(&mut self, ui: &mut egui::Ui) {
+        if !stream_audio::suportado() {
+            ui.horizontal(|ui| {
+                ui.label("Som:");
+                ui.weak("o som ainda não funciona neste sistema (por enquanto só no Windows).");
+            });
+            return;
+        }
+        let mut nova = self.escolha_som.clone();
+        let mut abriu = false;
+        ui.horizontal(|ui| {
+            ui.label("Som:");
+            let resposta = egui::ComboBox::from_id_salt("escolha_som")
+                .selected_text(self.texto_da_escolha(&self.escolha_som))
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for escolha in [
+                        EscolhaDeSom::Automatico,
+                        EscolhaDeSom::PcInteiro,
+                        EscolhaDeSom::Nenhum,
+                    ] {
+                        let texto = self.texto_da_escolha(&escolha);
+                        ui.selectable_value(&mut nova, escolha, texto);
+                    }
+                    if stream_audio::suporta_som_de_aplicativo() {
+                        ui.separator();
+                        if self.apps_com_som.is_empty() {
+                            ui.weak("Nenhum aplicativo com som aberto.");
+                        }
+                        for app in &self.apps_com_som {
+                            let escolha = EscolhaDeSom::Aplicativo {
+                                pid: app.pid,
+                                nome: app.nome.clone(),
+                            };
+                            let texto = if app.tocando {
+                                format!("Só {} 🔊", app.nome)
+                            } else {
+                                format!("Só {}", app.nome)
+                            };
+                            ui.selectable_value(&mut nova, escolha, texto);
+                        }
+                    } else {
+                        ui.weak(
+                            "Som de um aplicativo só: precisa do Windows 10 2004 ou mais novo.",
+                        );
+                    }
+                });
+            abriu = resposta.response.clicked();
+            ui.label("Ganho:");
+            let ganho = ui
+                .add(
+                    egui::Slider::new(&mut self.ganho_som, 1.0..=stream_audio::GANHO_MAXIMO)
+                        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                        .custom_parser(|t| {
+                            t.trim()
+                                .trim_end_matches('%')
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .map(|v| v / 100.0)
+                        }),
+                )
+                .on_hover_text(
+                    "Aumenta o som enviado sem mudar o volume do seu PC. Um limitador evita \
+                     estourar.",
+                );
+            if ganho.changed()
+                && let Some(captura) = &self.captura_som
+            {
+                captura.definir_ganho(self.ganho_som);
+            }
+            // Lembra o ganho ao soltar o controle (não a cada passo do arraste).
+            if ganho.drag_stopped() || (ganho.changed() && !ganho.dragged()) {
+                let mut perfil = self.perfil.borrow_mut();
+                perfil.configuracoes.ganho_do_som = (self.ganho_som * 100.0).round() as u16;
+                perfil.salvar_configuracoes();
+            }
+            match (&self.captura_som, &self.erro_som) {
+                (_, Some(erro)) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, primeira_maiuscula(erro));
+                }
+                (Some(captura), None) => {
+                    let estado = captura.estado();
+                    if let Some(erro) = &estado.erro {
+                        ui.colored_label(ui.visuals().warn_fg_color, primeira_maiuscula(erro));
+                    } else {
+                        ui.add(
+                            egui::ProgressBar::new(estado.nivel)
+                                .desired_width(80.0)
+                                .desired_height(8.0),
+                        )
+                        .on_hover_text("Volume do som capturado agora.");
+                        ui.weak(if estado.descricao.is_empty() {
+                            "abrindo…".to_string()
+                        } else {
+                            format!("capturando: {}", estado.descricao)
+                        });
+                    }
+                }
+                (None, None) => {
+                    ui.weak("quem assiste só vê a imagem.");
+                }
+            }
+        });
+        // Abriu a lista: atualiza quem está tocando som.
+        if abriu {
+            self.apps_com_som = stream_audio::listar_aplicativos().unwrap_or_default();
+        }
+        self.escolha_som = nova;
+    }
+
     fn abrir_transmissao(&mut self) {
         let conexao = self.perfil.borrow().conexao();
         match Transmissao::iniciar(conexao) {
@@ -748,6 +986,15 @@ fn abrir_pasta_com(caminho: &std::path::Path) {
         .spawn();
     #[cfg(not(windows))]
     let _ = caminho;
+}
+
+/// "a janela fechou" → "A janela fechou."
+fn primeira_maiuscula(texto: &str) -> String {
+    let mut letras = texto.chars();
+    match letras.next() {
+        Some(p) => p.to_uppercase().chain(letras).collect::<String>() + ".",
+        None => String::new(),
+    }
 }
 
 /// Quadros e bits por segundo que saem do encoder.

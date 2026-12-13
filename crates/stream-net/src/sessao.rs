@@ -1,9 +1,10 @@
 //! Uma sessão WebRTC entre dois PCs, rodando numa thread própria.
 //!
 //! O `Rtc` do str0m não faz rede sozinho ("sans I/O"): esta thread lê os sockets UDP, passa os
-//! pacotes para ele, manda pela rede o que ele pede e entrega os eventos (conectou, chegou vídeo,
-//! pediram quadro-chave). Tudo o que mexe na sessão chega por uma única fila ([`Entrada`]): os
-//! pacotes UDP (das threads de leitura), os quadros para enviar e o pedido de parar. Assim a
+//! pacotes para ele, manda pela rede o que ele pede e entrega os eventos (conectou, chegou vídeo
+//! ou som, pediram quadro-chave). Tudo o que mexe na sessão chega por uma única fila
+//! ([`Entrada`]): os pacotes UDP (das threads de leitura), os quadros e o som para enviar e o
+//! pedido de parar. Assim a
 //! thread dorme até a próxima coisa acontecer, sem atraso e sem gastar processador.
 
 use std::net::{SocketAddr, UdpSocket};
@@ -13,12 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use str0m::format::Codec;
 use str0m::media::{Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
-use crate::recepcao::QuadroRecebido;
-use crate::{ErroRede, Quadro, codigo_de_seguranca, ips_locais, stun};
+use crate::recepcao::{QuadroRecebido, SomRecebido};
+use crate::{ErroRede, Quadro, Som, codigo_de_seguranca, ips_locais, stun};
 
 /// Tamanho da fila de cada sessão (pacotes UDP e quadros).
 pub const TAMANHO_DA_FILA: usize = 1024;
@@ -32,6 +34,10 @@ const INTERVALO_DE_PEDIDOS: Duration = Duration::from_millis(500);
 /// Buffers dos sockets UDP: um quadro-chave em 4K passa de 1 MB.
 const BUFFER_DO_SOCKET: usize = 4 * 1024 * 1024;
 
+/// O relógio do vídeo e do som começa um pouco antes do primeiro quadro ou pacote de som da
+/// sessão, para que um pacote um pouco mais antigo que o primeiro não fique com tempo negativo.
+const FOLGA_DA_ORIGEM_100NS: i64 = 10 * 10_000_000;
+
 /// O que a thread da sessão recebe.
 pub enum Entrada {
     Udp {
@@ -41,6 +47,8 @@ pub enum Entrada {
     },
     /// Quadro de vídeo para enviar (só em quem transmite).
     Quadro(Quadro),
+    /// Pacote de som (Opus) para enviar (só em quem transmite).
+    Som(Som),
     /// Pedir um quadro-chave a quem transmite (só em quem assiste).
     PedirChave,
     /// Encerrar, com o motivo que aparece na tela.
@@ -76,6 +84,7 @@ pub enum Papel {
     },
     Assiste {
         ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
+        ao_receber_som: Box<dyn FnMut(SomRecebido) + Send>,
     },
 }
 
@@ -85,6 +94,8 @@ pub fn nova_rtc() -> Rtc {
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
         .clear_codecs()
         .enable_h264(true)
+        // Som em Opus, sem redundância (RED): um pacote perdido vira 20 ms de silêncio.
+        .enable_opus(true, false)
         // Guarda pacotes suficientes para um quadro-chave grande e os reenvios (NACK).
         .set_send_buffer_video(4000)
         .build(Instant::now())
@@ -233,6 +244,13 @@ pub struct Sessao {
     /// Vídeo recebido (quem assiste).
     recebimento: Option<Mid>,
     ultimo_pedido: Option<Instant>,
+    /// Som enviado (quem transmite): mídia e tipo de pacote Opus negociados.
+    envio_som: Option<(Mid, Pt)>,
+    /// Mídia de som criada na oferta de quem transmite.
+    mid_som: Option<Mid>,
+    /// Início do relógio comum ao vídeo e ao som desta sessão (unidades de 100 ns do PC de
+    /// quem transmite). Os dois usam a mesma origem para quem assiste poder sincronizá-los.
+    origem: Option<i64>,
 }
 
 impl Sessao {
@@ -248,25 +266,48 @@ impl Sessao {
             esperando_chave: true,
             recebimento: None,
             ultimo_pedido: None,
+            envio_som: None,
+            mid_som: None,
+            origem: None,
         }
     }
 
-    /// Quem transmite faz a oferta e já sabe qual é a mídia de vídeo.
-    pub fn com_midia_de_envio(mut self, mid: Mid) -> Self {
-        self.mid_envio = Some(mid);
+    /// Quem transmite faz a oferta e já sabe quais são as mídias de vídeo e de som.
+    pub fn com_midias_de_envio(mut self, video: Mid, som: Mid) -> Self {
+        self.mid_envio = Some(video);
+        self.mid_som = Some(som);
         self
+    }
+
+    /// Tipo de pacote negociado para enviar um codec numa mídia.
+    fn tipo_de_pacote(&mut self, mid: Mid, codec: Codec) -> Option<Pt> {
+        self.rtc.writer(mid).and_then(|w| {
+            w.payload_params()
+                .find(|p| p.spec().codec == codec)
+                .map(|p| p.pt())
+        })
     }
 
     /// Mídia e tipo de pacote H.264 negociados para enviar.
     fn resolver_envio(&mut self, mid: Mid) {
-        let pt = self.rtc.writer(mid).and_then(|w| {
-            w.payload_params()
-                .find(|p| p.spec().codec == str0m::format::Codec::H264)
-                .map(|p| p.pt())
-        });
-        if let Some(pt) = pt {
+        if let Some(pt) = self.tipo_de_pacote(mid, Codec::H264) {
             self.envio = Some((mid, pt));
         }
+    }
+
+    /// Mídia e tipo de pacote Opus negociados para enviar.
+    fn resolver_envio_som(&mut self, mid: Mid) {
+        if let Some(pt) = self.tipo_de_pacote(mid, Codec::Opus) {
+            self.envio_som = Some((mid, pt));
+        }
+    }
+
+    /// Tempo desde a origem comum da sessão, em unidades de 100 ns (nunca negativo).
+    fn tempo_relativo(&mut self, tempo_100ns: i64) -> u64 {
+        let origem = *self
+            .origem
+            .get_or_insert(tempo_100ns.saturating_sub(FOLGA_DA_ORIGEM_100NS));
+        tempo_100ns.saturating_sub(origem).max(0) as u64
     }
 
     /// Roda até a sessão acabar; o motivo fica em `estado.fim`.
@@ -327,6 +368,7 @@ impl Sessao {
                     }
                 }
                 Entrada::Quadro(quadro) => self.enviar_quadro(quadro),
+                Entrada::Som(som) => self.enviar_som(som),
                 Entrada::PedirChave => self.pedir_chave(),
                 Entrada::Parar(motivo) => return motivo,
             }
@@ -372,13 +414,25 @@ impl Sessao {
                 return Err("a conexão caiu".into());
             }
             Event::Closed => return Err("o outro lado encerrou a conexão".into()),
-            Event::MediaAdded(midia) if midia.kind == MediaKind::Video => match &self.papel {
-                Papel::Transmite { .. } => self.resolver_envio(midia.mid),
-                Papel::Assiste { .. } => self.recebimento = Some(midia.mid),
+            Event::MediaAdded(midia) => match (&self.papel, midia.kind) {
+                (Papel::Transmite { .. }, MediaKind::Video) => self.resolver_envio(midia.mid),
+                (Papel::Transmite { .. }, MediaKind::Audio) => self.resolver_envio_som(midia.mid),
+                (Papel::Assiste { .. }, MediaKind::Video) => self.recebimento = Some(midia.mid),
+                (Papel::Assiste { .. }, MediaKind::Audio) => {}
             },
             Event::KeyframeRequest(_) => {
                 if let Papel::Transmite { pedido_chave, .. } = &self.papel {
                     pedido_chave.store(true, Ordering::Relaxed);
+                }
+            }
+            Event::MediaData(dados) if dados.params.spec().codec == Codec::Opus => {
+                travar(&self.estado).bytes += dados.data.len() as u64;
+                if let Papel::Assiste { ao_receber_som, .. } = &mut self.papel {
+                    ao_receber_som(SomRecebido {
+                        dados: dados.data,
+                        tempo_100ns: em_100ns(dados.time),
+                        chegada: dados.network_time,
+                    });
                 }
             }
             Event::MediaData(dados) => {
@@ -392,10 +446,12 @@ impl Sessao {
                     // Faltou pacote no meio: a imagem fica quebrada até o próximo quadro-chave.
                     self.pedir_chave();
                 }
-                if let Papel::Assiste { ao_receber } = &mut self.papel {
+                if let Papel::Assiste { ao_receber, .. } = &mut self.papel {
                     ao_receber(QuadroRecebido {
                         dados: dados.data,
                         contiguo: dados.contiguous,
+                        tempo_100ns: em_100ns(dados.time),
+                        chegada: dados.network_time,
                     });
                 }
             }
@@ -405,6 +461,8 @@ impl Sessao {
     }
 
     fn enviar_quadro(&mut self, quadro: Quadro) {
+        // O relógio comum começa em qualquer quadro, mesmo nos que serão pulados.
+        let relativo = self.tempo_relativo(quadro.tempo_100ns);
         if self.envio.is_none()
             && let Some(mid) = self.mid_envio
         {
@@ -437,10 +495,7 @@ impl Sessao {
             return;
         };
         // O RTP de vídeo conta o tempo em 90 kHz; o encoder, em unidades de 100 ns.
-        let tempo = MediaTime::new(
-            (quadro.tempo_100ns.max(0) as u64) * 9 / 1000,
-            Frequency::NINETY_KHZ,
-        );
+        let tempo = MediaTime::new(relativo * 9 / 1000, Frequency::NINETY_KHZ);
         let bytes = quadro.dados.len() as u64;
         if escritor
             .write(pt, Instant::now(), tempo, Arc::clone(&quadro.dados))
@@ -449,6 +504,30 @@ impl Sessao {
             let mut estado = travar(&self.estado);
             estado.quadros += 1;
             estado.bytes += bytes;
+        }
+    }
+
+    fn enviar_som(&mut self, som: Som) {
+        if self.envio_som.is_none()
+            && let Some(mid) = self.mid_som
+        {
+            self.resolver_envio_som(mid);
+        }
+        let Some((mid, pt)) = self.envio_som else {
+            return;
+        };
+        if !matches!(self.papel, Papel::Transmite { .. }) || !travar(&self.estado).conectada {
+            return;
+        }
+        // O RTP do Opus conta o tempo em 48 kHz: 100 ns × 48 000 / 10 000 000 = × 6 / 1250.
+        let relativo = self.tempo_relativo(som.tempo_100ns);
+        let tempo = MediaTime::new(relativo * 6 / 1250, Frequency::FORTY_EIGHT_KHZ);
+        let bytes = som.dados.len() as u64;
+        let Some(escritor) = self.rtc.writer(mid) else {
+            return;
+        };
+        if escritor.write(pt, Instant::now(), tempo, som.dados).is_ok() {
+            travar(&self.estado).bytes += bytes;
         }
     }
 
@@ -474,6 +553,21 @@ impl Sessao {
             self.ultimo_pedido = Some(agora);
         }
     }
+}
+
+/// Tempo RTP recebido em unidades de 100 ns (a mesma escala de quem transmite).
+fn em_100ns(tempo: MediaTime) -> i64 {
+    let frequencia = u128::from(tempo.frequency().get());
+    (u128::from(tempo.numer()) * 10_000_000 / frequencia) as i64
+}
+
+/// Entrega um pacote de som a uma sessão sem bloquear quem chama (a thread da captura de som).
+/// Com a fila cheia, o pacote é descartado (vira 20 ms de silêncio do outro lado).
+pub fn entregar_som(fila: &SyncSender<Entrada>, som: Som) -> bool {
+    !matches!(
+        fila.try_send(Entrada::Som(som)),
+        Err(TrySendError::Disconnected(_))
+    )
 }
 
 /// Entrega um quadro a uma sessão sem bloquear quem chama (a thread do encoder). Se a fila

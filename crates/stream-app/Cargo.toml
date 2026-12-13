@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 stream-core.workspace = true
 stream-capture.workspace = true
+stream-audio.workspace = true
 stream-encode.workspace = true
 stream-decode.workspace = true
 stream-net.workspace = true

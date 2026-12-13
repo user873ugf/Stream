@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stream_net::{
-    ConfigConexao, Encontro, FaseRecepcao, Identidade, Quadro, Recepcao, Transmissao,
+    ConfigConexao, Encontro, FaseRecepcao, Identidade, Quadro, Recepcao, Som, Transmissao,
 };
 use stream_signal::Servidor;
 
@@ -143,6 +143,66 @@ fn convite_sala_de_espera_e_video() {
     assert!(esperar(Duration::from_secs(5), || transmissao
         .espectadores()
         .is_empty()));
+}
+
+#[test]
+fn som_chega_no_mesmo_relogio_do_video() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let transmissao = Transmissao::iniciar(config(&servidor, "Ana")).unwrap();
+    let videos: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let sons: Arc<Mutex<Vec<(i64, usize)>>> = Arc::default();
+    let (v, s) = (Arc::clone(&videos), Arc::clone(&sons));
+    let recepcao = Recepcao::conectar_com_som(
+        &transmissao.convite(),
+        config(&servidor, "Bia"),
+        Box::new(move |q| v.lock().unwrap().push(q.tempo_100ns)),
+        Box::new(move |som| s.lock().unwrap().push((som.tempo_100ns, som.dados.len()))),
+    )
+    .unwrap();
+    assert!(esperar(Duration::from_secs(10), || transmissao
+        .pedidos()
+        .len()
+        == 1));
+    transmissao.aceitar(transmissao.pedidos()[0].id);
+    assert!(esperar(Duration::from_secs(15), || recepcao.estado().fase
+        == FaseRecepcao::Conectada));
+    assert!(esperar(Duration::from_secs(5), || transmissao
+        .espectadores()
+        .first()
+        .is_some_and(|e| e.conectado)));
+
+    // Relógio de quem transmite bem longe do zero, como o contador do Windows depois de dias
+    // ligado: quem assiste recebe os tempos a partir de uma origem comum.
+    let base: i64 = 3_600 * 24 * 10_000_000;
+    let emissor = transmissao.emissor();
+    let mut quadro = quadro_falso(0, true, 2_000);
+    quadro.tempo_100ns = base;
+    emissor.enviar(&quadro);
+    for n in 0..20i64 {
+        emissor.enviar_som(&Som {
+            dados: vec![0xFC, n as u8, 1, 2, 3].into(),
+            tempo_100ns: base + 1_000_000 + n * 200_000,
+        });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        esperar(Duration::from_secs(5), || sons.lock().unwrap().len() >= 20
+            && !videos.lock().unwrap().is_empty()),
+        "chegaram {} pacotes de som",
+        sons.lock().unwrap().len()
+    );
+    let video = videos.lock().unwrap()[0];
+    let sons = sons.lock().unwrap().clone();
+    // 100 ms depois do quadro, de 20 em 20 ms (o RTP do vídeo arredonda para 1/90 000 s).
+    for (n, (tempo, tamanho)) in sons.iter().enumerate() {
+        let esperado = 1_000_000 + n as i64 * 200_000;
+        assert!(
+            (tempo - video - esperado).abs() < 200,
+            "som {n}: {} em vez de {esperado}",
+            tempo - video
+        );
+        assert_eq!(*tamanho, 5);
+    }
 }
 
 #[test]
