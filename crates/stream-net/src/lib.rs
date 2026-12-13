@@ -8,7 +8,7 @@
 //! O meio de encontro só repassa mensagens cifradas com a chave do convite e assinadas com a
 //! **identidade** de cada pessoa ([`Identidade`], Ed25519). As descrições da sessão (SDP, com
 //! os endereços e as impressões dos certificados DTLS) vão cifradas só para a outra ponta.
-//! Depois, o vídeo vai por WebRTC sobre UDP: ICE acha o caminho direto (com ajuda de STUN
+//! Depois, o vídeo e o som vão por WebRTC sobre UDP: ICE acha o caminho direto (com ajuda de STUN
 //! público para atravessar o roteador), DTLS combina as chaves e SRTP cifra cada pacote. Cada
 //! lado mostra um código de segurança de 6 dígitos tirado dos dois certificados DTLS.
 //!
@@ -27,7 +27,7 @@ mod transmissao;
 
 pub use encontro::cripto::Identidade;
 pub use encontro::{Encontro, PORTA_DO_SERVIDOR, RELAYS_PADRAO, SERVIDOR_PADRAO, SituacaoEncontro};
-pub use recepcao::{EstadoRecepcao, FaseRecepcao, QuadroRecebido, Recepcao};
+pub use recepcao::{EstadoRecepcao, FaseRecepcao, QuadroRecebido, Recepcao, SomRecebido};
 pub use transmissao::{Emissor, Espectador, PedidoDeEntrada, Transmissao};
 
 /// O que os dois lados precisam para conectar.
@@ -73,6 +73,17 @@ impl fmt::Debug for Quadro {
             .field("chave", &self.chave)
             .finish()
     }
+}
+
+/// Um pacote de som Opus (20 ms) para enviar.
+///
+/// `tempo_100ns` usa o mesmo relógio dos quadros de vídeo ([`Quadro::tempo_100ns`]: o contador
+/// de alta precisão do Windows, em unidades de 100 ns). É isso que deixa quem assiste tocar o
+/// som junto com a imagem.
+#[derive(Debug, Clone)]
+pub struct Som {
+    pub dados: Arc<[u8]>,
+    pub tempo_100ns: i64,
 }
 
 /// Erro de rede, já em texto para mostrar na tela.

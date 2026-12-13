@@ -1,5 +1,5 @@
 //! Lado de quem assiste: entra na sala do convite, pede para entrar, espera a aprovação e
-//! recebe o vídeo pela conexão direta.
+//! recebe o vídeo e o som pela conexão direta.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
@@ -30,6 +30,19 @@ pub struct QuadroRecebido {
     /// `false` se faltou pacote antes dele: a imagem pode sair quebrada até o próximo
     /// quadro-chave (que já foi pedido).
     pub contiguo: bool,
+    /// Momento do quadro no relógio de quem transmite (100 ns), na mesma escala do som.
+    pub tempo_100ns: i64,
+    /// Quando o primeiro pacote do quadro chegou a este PC.
+    pub chegada: Instant,
+}
+
+/// Um pacote de som Opus recebido (20 ms).
+pub struct SomRecebido {
+    pub dados: Arc<[u8]>,
+    /// Momento do som no relógio de quem transmite (100 ns), na mesma escala do vídeo.
+    pub tempo_100ns: i64,
+    /// Quando o pacote chegou a este PC.
+    pub chegada: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +100,17 @@ impl Recepcao {
         config: ConfigConexao,
         ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
     ) -> Result<Self, ErroRede> {
+        Self::conectar_com_som(convite, config, ao_receber, Box::new(|_| {}))
+    }
+
+    /// Como [`Recepcao::conectar`], e `ao_receber_som` recebe cada pacote de som (também na
+    /// thread da rede).
+    pub fn conectar_com_som(
+        convite: &str,
+        config: ConfigConexao,
+        ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
+        ao_receber_som: Box<dyn FnMut(SomRecebido) + Send>,
+    ) -> Result<Self, ErroRede> {
         let convite = Convite::ler(convite)?;
         let estado: Compartilhado = Arc::new(Mutex::new(EstadoSessao::default()));
         let info = Arc::new(Mutex::new(Info {
@@ -106,6 +130,7 @@ impl Recepcao {
                     &convite,
                     &config,
                     ao_receber,
+                    ao_receber_som,
                     &estado_t,
                     &info_t,
                     &controle_t,
@@ -197,6 +222,7 @@ fn rodar(
     convite: &Convite,
     config: &ConfigConexao,
     ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
+    ao_receber_som: Box<dyn FnMut(SomRecebido) + Send>,
     estado: &Compartilhado,
     info: &Arc<Mutex<Info>>,
     controle: &Arc<Mutex<Controle>>,
@@ -347,7 +373,10 @@ fn rodar(
     let sessao = Sessao::nova(
         rtc,
         sockets,
-        Papel::Assiste { ao_receber },
+        Papel::Assiste {
+            ao_receber,
+            ao_receber_som,
+        },
         Arc::clone(estado),
     );
     sessao.rodar(recebe);
