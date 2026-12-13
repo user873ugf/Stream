@@ -1,11 +1,14 @@
 [package]
 name = "stream-decode"
-description = "Decodificação de vídeo do Stream (H.264 na placa de vídeo), com um módulo por sistema."
+description = "Decodificação de vídeo do Stream (H.264, HEVC e AV1, na placa de vídeo quando der), com um módulo por sistema."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+stream-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -19,8 +22,22 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
 ] }
 
-# Como o stream-encode: Media Foundation e Direct3D 11 só existem por FFI. `unsafe` negado no
-# crate e liberado só no módulo do Windows, com SAFETY em cada bloco.
+# Linux: os decodificadores do GStreamer (VA-API, NVDEC, FFmpeg, dav1d).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+
+# macOS: VideoToolbox pelas ligações objc2.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
+block2 = "0.6"
+
+# Como o stream-encode: Media Foundation, Direct3D 11 e VideoToolbox só existem por FFI. `unsafe`
+# negado no crate e liberado só no módulo de cada sistema, com SAFETY em cada bloco.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

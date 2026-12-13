@@ -1,4 +1,8 @@
-//! Decodificação H.264 no Windows com o decodificador do Media Foundation.
+//! Decodificação no Windows com os decodificadores do Media Foundation.
+//!
+//! H.264 usa o decodificador que vem com o Windows. HEVC e AV1 usam o que estiver instalado
+//! (as extensões "HEVC Video Extensions" e "AV1 Video Extension" da Microsoft Store, ou o do
+//! fabricante da placa); se não houver, o codec fica fora da negociação.
 //!
 //! O decodificador da Microsoft (MFT síncrono) usa a placa de vídeo pelo DXVA quando recebe um
 //! dispositivo Direct3D 11; as imagens saem como texturas NV12 na GPU, que copiamos para uma
@@ -21,24 +25,124 @@ use ::windows::Win32::Graphics::Direct3D11::{
 };
 use ::windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use ::windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFDXGIBuffer,
-    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFSTARTUP_LITE, MFStartup, MFT_MESSAGE_COMMAND_FLUSH,
+    CLSID_MSH264DecoderMFT, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate,
+    IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_H264,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12,
 };
 use ::windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use ::windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
-use ::windows::core::{GUID, Interface};
+use ::windows::core::{GUID, Interface, PWSTR};
 
-use crate::{QuadroDecodificado, nv12_para_rgba};
+use crate::{CodecDeVideo, QuadroDecodificado, nv12_para_rgba};
+
+fn subtipo(codec: CodecDeVideo) -> GUID {
+    match codec {
+        CodecDeVideo::Av1 => MFVideoFormat_AV1,
+        CodecDeVideo::H265 => MFVideoFormat_HEVC,
+        CodecDeVideo::H264 => MFVideoFormat_H264,
+    }
+}
+
+/// H.264 sempre (vem com o Windows); HEVC e AV1 se houver decodificador instalado.
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    if iniciar_media_foundation().is_err() {
+        return vec![CodecDeVideo::H264];
+    }
+    CodecDeVideo::PREFERENCIA
+        .into_iter()
+        .filter(|&c| {
+            c == CodecDeVideo::H264 || decodificadores(c).is_ok_and(|lista| !lista.is_empty())
+        })
+        .collect()
+}
+
+/// Decodificadores síncronos registrados para o codec, que entregam NV12.
+fn decodificadores(codec: CodecDeVideo) -> Resultado<Vec<IMFActivate>> {
+    let entrada = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: subtipo(codec),
+    };
+    let saida = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_NV12,
+    };
+    let mut lista: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut quantos = 0u32;
+    // SAFETY: tipos locais; a lista é alocada pelo sistema e liberada abaixo.
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&entrada),
+            Some(&saida),
+            &mut lista,
+            &mut quantos,
+        )
+    }
+    .map_err(texto)?;
+    let mut ativadores = Vec::with_capacity(quantos as usize);
+    if !lista.is_null() {
+        for i in 0..quantos as usize {
+            // SAFETY: `lista` tem `quantos` itens; cada um é lido (movido) uma única vez.
+            if let Some(a) = unsafe { std::ptr::read(lista.add(i)) } {
+                ativadores.push(a);
+            }
+        }
+        // SAFETY: libera o vetor alocado pelo MFTEnumEx (os itens já foram movidos).
+        unsafe { CoTaskMemFree(Some(lista as *const _)) };
+    }
+    Ok(ativadores)
+}
+
+fn nome_do_ativador(ativador: &IMFActivate) -> Option<String> {
+    let mut ptr = PWSTR::null();
+    let mut tamanho = 0u32;
+    // SAFETY: o sistema aloca o texto; copiamos e liberamos com CoTaskMemFree.
+    unsafe {
+        ativador
+            .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut ptr, &mut tamanho)
+            .ok()?;
+        let texto = ptr.to_string().ok();
+        CoTaskMemFree(Some(ptr.0 as *const _));
+        texto
+    }
+}
+
+/// Abre o decodificador do codec. Devolve também o nome para mostrar.
+fn criar_decodificador(codec: CodecDeVideo) -> Resultado<(IMFTransform, String)> {
+    if codec == CodecDeVideo::H264 {
+        // SAFETY: cria o decodificador H.264 que vem com o Windows.
+        let transform =
+            unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|e| format!("o decodificador H.264 do Windows não abriu: {}", texto(e)))?;
+        return Ok((transform, "Microsoft H.264".into()));
+    }
+    let mut ultimo_erro = format!(
+        "nenhum decodificador {} instalado (instale a extensão de vídeo da Microsoft Store)",
+        codec.nome()
+    );
+    for ativador in decodificadores(codec)? {
+        let nome = nome_do_ativador(&ativador).unwrap_or_else(|| codec.nome().to_string());
+        // SAFETY: cria o objeto descrito pelo ativador.
+        match unsafe { ativador.ActivateObject::<IMFTransform>() } {
+            Ok(t) => return Ok((t, nome)),
+            Err(e) => ultimo_erro = format!("{nome}: {}", texto(e)),
+        }
+    }
+    Err(ultimo_erro)
+}
 
 type Resultado<T> = Result<T, String>;
 
@@ -69,6 +173,8 @@ struct Formato {
 
 pub struct Motor {
     transform: IMFTransform,
+    codec: CodecDeVideo,
+    nome: String,
     /// Placa de vídeo, se o decodificador aceitou usá-la.
     placa: Option<Placa>,
     /// O decodificador entrega as próprias amostras (modo placa de vídeo).
@@ -86,14 +192,11 @@ struct Placa {
 }
 
 impl Motor {
-    pub fn abrir() -> Resultado<Self> {
+    pub fn abrir(codec: CodecDeVideo) -> Resultado<Self> {
         // SAFETY: liga o COM nesta thread (a do decodificador) no modo multithread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         iniciar_media_foundation()?;
-        // SAFETY: cria o decodificador H.264 que vem com o Windows.
-        let transform: IMFTransform =
-            unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|e| format!("o decodificador H.264 do Windows não abriu: {}", texto(e)))?;
+        let (transform, nome) = criar_decodificador(codec)?;
 
         // SAFETY: atributos e opções do MFT recém-criado, com valores locais.
         unsafe {
@@ -109,6 +212,8 @@ impl Motor {
 
         let mut motor = Self {
             transform,
+            codec,
+            nome,
             placa,
             fornece_amostras: false,
             formato: Formato::default(),
@@ -130,9 +235,9 @@ impl Motor {
 
     pub fn nome(&self) -> String {
         if self.placa.is_some() {
-            "Microsoft H.264 (na placa de vídeo)".into()
+            format!("{} (na placa de vídeo)", self.nome)
         } else {
-            "Microsoft H.264 (no processador)".into()
+            format!("{} (no processador)", self.nome)
         }
     }
 
@@ -148,11 +253,15 @@ impl Motor {
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(texto)?;
             entrada
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .SetGUID(&MF_MT_SUBTYPE, &subtipo(self.codec))
                 .map_err(texto)?;
-            self.transform
-                .SetInputType(0, &entrada, 0)
-                .map_err(|e| format!("o decodificador recusou H.264: {}", texto(e)))?;
+            self.transform.SetInputType(0, &entrada, 0).map_err(|e| {
+                format!(
+                    "o decodificador recusou {}: {}",
+                    self.codec.nome(),
+                    texto(e)
+                )
+            })?;
         }
         self.escolher_saida()
     }

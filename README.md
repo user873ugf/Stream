@@ -1,7 +1,7 @@
 # Stream
 
 App desktop nativo, em Rust, para transmitir a tela para até 3 amigos por conexão P2P direta e cifrada.
-Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
+Roda em Windows 10/11, macOS 13+ (Apple Silicon e Intel) e Linux (Wayland ou X11).
 
 ## Estrutura
 
@@ -9,13 +9,15 @@ Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
 | --- | --- |
 | `crates/stream-app` | O app com interface (egui sobre wgpu). Gera o executável `stream`. |
 | `crates/stream-core` | Partes comuns sem interface. Codificação e rede entram aqui nas próximas fases. |
-| `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows pronto (Windows Graphics Capture); Linux e macOS numa fase seguinte. |
-| `crates/stream-audio` | Som: captura de um aplicativo só ou do PC inteiro (WASAPI), Opus em Rust puro e reprodução sincronizada com a imagem. Windows pronto; nada é gravado. |
-| `crates/stream-encode` | Codificação H.264 no encoder de hardware da placa de vídeo (NVENC, AMF ou Quick Sync, pelo Media Foundation), sem o quadro sair da GPU. Grava clipes .mp4 de teste. |
+| `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows Graphics Capture no Windows, GStreamer no Linux (X11, ou portal do Wayland com PipeWire) e ScreenCaptureKit no macOS. |
+| `crates/stream-audio` | Som: captura de um aplicativo só ou do PC inteiro (WASAPI no Windows, GStreamer/PipeWire no Linux, ScreenCaptureKit no macOS), Opus em Rust puro e reprodução sincronizada com a imagem. Nada é gravado. |
+| `crates/stream-encode` | Codificação AV1, HEVC ou H.264 na placa de vídeo: Media Foundation no Windows, GStreamer no Linux (VA-API, NVENC; x264 como reserva), VideoToolbox no macOS. Grava clipes .mp4 de teste. |
 | `crates/stream-net` | Rede: convite curto, sala de espera, identidade e conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE com STUN, DTLS-SRTP). |
 | `crates/stream-signal` | Servidor de encontro (opcional): junta quem transmite e quem assiste e repassa mensagens cifradas. Protocolo em `crates/stream-signal/PROTOCOLO.md`. |
-| `crates/stream-decode` | Decodificação H.264 de quem assiste, na placa de vídeo (DXVA, pelo Media Foundation) ou no processador. |
-| `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel). |
+| `crates/stream-decode` | Decodificação de quem assiste (AV1, HEVC ou H.264), na placa de vídeo quando der: Media Foundation no Windows, GStreamer no Linux, VideoToolbox no macOS. |
+| `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel), e os instaladores do Windows (.exe) e do Mac (.dmg). |
+| `empacotar/macos` | Info.plist, instruções e o script que monta o `Stream.app` e o `.dmg`. |
+| `empacotar/windows` | Script do Inno Setup que monta o instalador `.exe` do Windows. |
 
 ## Preparar o Windows (uma vez)
 
@@ -165,6 +167,48 @@ Deixe esse terminal aberto. Sempre que um arquivo `.rs` ou `Cargo.toml` mudar, o
 recompila e abre de novo. Se der erro de compilação, o erro aparece no terminal e o app volta assim que o
 código estiver certo. Para parar, `Ctrl+C` no terminal.
 
+## Instalador do Windows
+
+O CI também monta um instalador `.exe` (Inno Setup) a cada envio: na página do pull request, abra **Checks** →
+**CI** → **Summary** e baixe **Stream-Windows** em "Artifacts". Ele instala só para o seu usuário (sem pedir
+administrador) e cria o atalho no menu Iniciar. Como não tem assinatura digital, o Windows mostra "O Windows
+protegeu o computador": clique em **Mais informações** → **Executar assim mesmo**.
+
+## Linux
+
+Pacotes (Ubuntu/Debian; em outras distribuições os nomes são parecidos):
+
+```sh
+sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-pipewire gstreamer1.0-pulseaudio \
+  pipewire-bin
+# Para compilar: libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libasound2-dev
+```
+
+- **X11**: a lista mostra os monitores e as janelas, como no Windows.
+- **Wayland**: a lista tem uma opção só, "Tela ou janela"; ao transmitir, o próprio sistema pergunta o que
+  compartilhar.
+- **Codec**: AV1 e HEVC só com encoder na placa (VA-API da Intel/AMD ou NVENC); H.264 sempre funciona (x264 no
+  processador, se a placa não tiver).
+- **Som**: "PC inteiro" usa o monitor da saída de som (PulseAudio ou PipeWire); um aplicativo só precisa do
+  PipeWire.
+- Não dá para esconder a janela do Stream da captura de tela no Linux.
+
+## Mac
+
+O instalador `.dmg` é montado pelo CI a cada envio: na página do pull request, abra **Checks** → **CI** →
+**Summary** e baixe **Stream-macOS** em "Artifacts". Funciona no macOS 13 (Ventura) ou mais novo, em Mac
+com Apple Silicon ou Intel. O app não é assinado pela Apple: as instruções para abrir mesmo assim e para dar a
+permissão de gravação de tela estão no `LEIA-ME.txt` dentro do `.dmg`
+([empacotar/macos/LEIA-ME.txt](empacotar/macos/LEIA-ME.txt)).
+
+- **Codec**: H.264 e HEVC na placa de vídeo (VideoToolbox). O Mac não codifica nem decodifica AV1: com um
+  Mac na conversa, o Stream escolhe HEVC ou H.264.
+- **Som**: do Mac inteiro (menos o próprio Stream) ou de um aplicativo só, pelo ScreenCaptureKit.
+
+Para compilar no próprio Mac: instale o Xcode Command Line Tools (`xcode-select --install`) e o Rust
+(<https://rustup.rs>), e rode `cargo run` na pasta do projeto.
+
 ## Conferir antes de enviar
 
 ```powershell
@@ -182,4 +226,5 @@ A fase 1 fez o esqueleto. A fase 2 fez a captura de monitor e janela no Windows 
 codificação H.264 na placa de vídeo. A fase 3 fez a transmissão direta e cifrada entre dois PCs (WebRTC) e o
 visualizador com decodificação na placa. A fase 4 trouxe o convite sem IP, o encontro por servidor ou
 descentralizado (Nostr), a sala de espera, a identidade e o STUN. A fase 5 trouxe o som: de um aplicativo só
-ou do PC inteiro, cifrado na mesma conexão e sincronizado com a imagem.
+ou do PC inteiro, cifrado na mesma conexão e sincronizado com a imagem. A fase 6 levou o app para o Linux e o
+macOS e escolhe sozinha o melhor codec que os dois lados têm (AV1, HEVC ou H.264).

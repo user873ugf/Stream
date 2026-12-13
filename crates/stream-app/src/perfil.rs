@@ -218,6 +218,8 @@ impl Perfil {
             identidade: self.identidade.clone(),
             nome: self.configuracoes.nome.clone(),
             usar_stun: self.configuracoes.usar_stun,
+            // Cada tela preenche: codificar (transmitir) ou decodificar (assistir).
+            codecs: Vec::new(),
         }
     }
 

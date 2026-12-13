@@ -6,13 +6,16 @@
 //! cargo run --example ponta_a_ponta -- 8 C:\caminho\quadro.ppm
 //! ```
 //! (segundos de teste; opcional: salva o último quadro decodificado em .ppm)
+//!
+//! O codec é o melhor que este PC codifica e decodifica; `STREAM_CODEC=h264` (ou `hevc`, `av1`)
+//! força um.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use stream_capture::{Captura, FonteId, Opcoes};
 use stream_decode::Decodificador;
-use stream_encode::{Config, Resolucao};
+use stream_encode::{CodecDeVideo, Config, Grupo, Resolucao};
 use stream_net::{ConfigConexao, Encontro, Identidade, Quadro, Recepcao, Transmissao};
 
 fn main() {
@@ -27,6 +30,21 @@ fn main() {
         .expect("um monitor");
     println!("fonte: {}", monitor.nome);
 
+    let codifica = stream_encode::codecs_suportados();
+    let decodifica = stream_decode::codecs_suportados();
+    println!(
+        "codifica: {:?} · decodifica: {:?}",
+        codifica.iter().map(|c| c.nome()).collect::<Vec<_>>(),
+        decodifica.iter().map(|c| c.nome()).collect::<Vec<_>>()
+    );
+    let codec = match std::env::var("STREAM_CODEC").unwrap_or_default().as_str() {
+        "h264" => CodecDeVideo::H264,
+        "hevc" | "h265" => CodecDeVideo::H265,
+        "av1" => CodecDeVideo::Av1,
+        _ => CodecDeVideo::melhor_em_comum(&codifica, &decodifica).unwrap_or(CodecDeVideo::H264),
+    };
+    println!("codec: {}", codec.nome());
+
     let servidor = stream_signal::Servidor::iniciar("127.0.0.1:0").expect("servidor de encontro");
     let config = |nome: &str| ConfigConexao {
         encontro: Encontro::Servidor {
@@ -35,11 +53,13 @@ fn main() {
         identidade: Identidade::nova(),
         nome: nome.into(),
         usar_stun: false,
+        codecs: vec![codec],
     };
     let transmissao = Transmissao::iniciar(config("Quem transmite")).expect("abrir transmissão");
     let emissor = transmissao.emissor();
-    let destino = Box::new(move |p: &stream_encode::Pacote| {
+    let destino: stream_encode::DestinoCompartilhado = Arc::new(move |p| {
         emissor.enviar(&Quadro {
+            codec: p.codec,
             dados: p.dados.as_slice().into(),
             tempo_100ns: p.tempo_100ns,
             chave: p.chave,
@@ -58,7 +78,10 @@ fn main() {
         resolucao,
         ..Config::default()
     };
-    let (codificador, painel) = stream_encode::codificador(config_encoder, destino);
+    let grupo = Grupo::default();
+    grupo.definir_codecs(&[codec]);
+    let codificador = stream_encode::codificadores(config_encoder, grupo.clone(), destino);
+    let painel = grupo.paineis()[0].1.clone();
     let _captura = Captura::iniciar(
         monitor.id,
         Opcoes::default(),
@@ -72,7 +95,7 @@ fn main() {
     let recepcao = Recepcao::conectar(
         &transmissao.convite(),
         config("Quem assiste"),
-        Box::new(move |q| d.enviar(q.dados)),
+        Box::new(move |q| d.enviar(q.codec, q.dados)),
     )
     .expect("conectar");
     // Aprova o pedido assim que ele chegar à sala de espera.
@@ -123,6 +146,7 @@ fn main() {
         "recepcao: {:?} codigo={:?} quadros={} bytes={}",
         rec.fase, rec.codigo_seguranca, rec.quadros, rec.bytes
     );
+    println!("codec negociado: {:?}", rec.codec.map(CodecDeVideo::nome));
     println!(
         "decodificador: {:?} na_placa={} {}x{} quadros={} falhas={} erro={:?}",
         dec.decodificador, dec.na_placa, dec.largura, dec.altura, dec.quadros, dec.falhas, dec.erro

@@ -28,7 +28,28 @@ windows = { version = "0.62", features = [
 # A macro `implement` (o aviso de "interface de som pronta" do Windows) usa o windows-core.
 windows-core = "0.62"
 
-# Como o stream-capture: WASAPI só existe por FFI. `unsafe` negado no crate e liberado só no
+# Linux: captura com o GStreamer (monitor do PulseAudio/PipeWire, ou o nó de um aplicativo no
+# PipeWire, listado pelo pw-dump) e caixa de som com o cpal (ALSA).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+serde_json = "1"
+x11rb = "0.14"
+
+# macOS: o som vem do ScreenCaptureKit, pela mesma lista e o mesmo SCStream do stream-capture.
+[target.'cfg(target_os = "macos")'.dependencies]
+stream-capture.workspace = true
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-audio-types = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay"] }
+objc2-core-media = "0.3"
+objc2-screen-capture-kit = "0.3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+cpal = "0.18"
+
+# Como o stream-capture: WASAPI e ScreenCaptureKit só existem por FFI. `unsafe` negado no crate e liberado só no
 # módulo do Windows, com SAFETY em cada bloco.
 [lints.rust]
 unsafe_code = "deny"

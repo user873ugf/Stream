@@ -9,7 +9,9 @@
 //!
 //! Nada é gravado. No Windows a captura usa o WASAPI: o som de um aplicativo usa o "loopback
 //! de processo" (Windows 10 versão 2004 ou mais novo); o PC inteiro usa o mesmo recurso
-//! excluindo o próprio Stream ou, em versões antigas, o loopback da saída de som padrão.
+//! excluindo o próprio Stream ou, em versões antigas, o loopback da saída de som padrão. No
+//! Linux, o GStreamer (monitor da saída padrão, ou o nó do aplicativo no PipeWire); no macOS, o
+//! ScreenCaptureKit (macOS 13 ou mais novo). A caixa de som no Linux e no Mac usa o `cpal`.
 
 // `unsafe` só é liberado dentro do módulo do sistema (ver Cargo.toml).
 #![deny(unsafe_code)]
@@ -32,9 +34,23 @@ mod win;
 #[cfg(windows)]
 use win as sistema;
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod caixa_cpal;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as sistema;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as sistema;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod outros;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
 use empacotador::Empacotador;
@@ -98,15 +114,36 @@ fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Por que não há som, quando [`suportado`] responde `false`.
+pub const MENSAGEM_SEM_SOM: &str = if cfg!(target_os = "linux") {
+    "o som não abriu: faltam os plugins de som do GStreamer (pacotes gstreamer1.0-pulseaudio ou \
+     gstreamer1.0-pipewire)"
+} else if cfg!(target_os = "macos") {
+    "o som precisa do macOS 13 (Ventura) ou mais novo"
+} else {
+    "o som não funciona neste sistema"
+};
+
 /// Este sistema tem som nesta versão do app?
 pub fn suportado() -> bool {
     sistema::suportado()
 }
 
-/// Dá para pegar o som de um aplicativo só (Windows 10 versão 2004 ou mais novo)?
+/// Dá para pegar o som de um aplicativo só? (Ver [`REQUISITO_DO_SOM_DE_APLICATIVO`].)
 pub fn suporta_som_de_aplicativo() -> bool {
     sistema::suporta_som_de_aplicativo()
 }
+
+/// O que falta quando [`suporta_som_de_aplicativo`] responde `false`, para mostrar na tela.
+pub const REQUISITO_DO_SOM_DE_APLICATIVO: &str = if cfg!(windows) {
+    "precisa do Windows 10 versão 2004 ou mais novo"
+} else if cfg!(target_os = "linux") {
+    "precisa do PipeWire e do plugin dele para o GStreamer (pacote gstreamer1.0-pipewire)"
+} else if cfg!(target_os = "macos") {
+    "precisa do macOS 13 (Ventura) ou mais novo"
+} else {
+    "não funciona neste sistema"
+};
 
 /// Aplicativos com som aberto agora (os que estão tocando primeiro). O próprio Stream fica de fora.
 pub fn listar_aplicativos() -> Result<Vec<AppComSom>, ErroAudio> {
@@ -155,16 +192,13 @@ impl CapturaDeSom {
         mut destino: Box<dyn FnMut(PacoteDeAudio) + Send>,
     ) -> Result<Self, ErroAudio> {
         if !suportado() {
-            return Err(ErroAudio(
-                "o som ainda não funciona neste sistema (por enquanto só no Windows)".into(),
-            ));
+            return Err(ErroAudio(MENSAGEM_SEM_SOM.into()));
         }
         if matches!(fonte, FonteDeSom::Aplicativo { .. }) && !suporta_som_de_aplicativo() {
-            return Err(ErroAudio(
-                "pegar o som de um aplicativo só precisa do Windows 10 versão 2004 ou mais novo; \
-                 escolha \"PC inteiro\""
-                    .into(),
-            ));
+            return Err(ErroAudio(format!(
+                "pegar o som de um aplicativo só {REQUISITO_DO_SOM_DE_APLICATIVO}; escolha \
+                 \"PC inteiro\""
+            )));
         }
         let mut empacotador = Empacotador::novo().map_err(ErroAudio)?;
         let controle = Arc::new(Controle {

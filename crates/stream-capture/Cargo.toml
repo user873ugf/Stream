@@ -31,8 +31,33 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# Este é o único crate que pode usar `unsafe`: as APIs de captura do sistema (Windows Graphics
-# Capture, Direct3D 11, Win32) só existem por FFI. Por isso ele não herda `unsafe_code = "forbid"`
+# Linux: GStreamer faz a captura (ximagesrc no X11, pipewiresrc no Wayland). A lista de monitores
+# e janelas do X11 vem do x11rb; no Wayland quem escolhe é o próprio sistema, pelo portal de
+# captura de tela (ashpd, D-Bus em Rust puro).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+x11rb = { version = "0.14", features = ["randr", "res"] }
+ashpd = { version = "0.14", default-features = false, features = ["screencast", "async-io"] }
+pollster = "1"
+
+# macOS: ScreenCaptureKit (macOS 12.3+), pelas ligações objc2 (geradas dos cabeçalhos da Apple).
+# O módulo `mac` é público porque o stream-audio usa a mesma lista e o mesmo SCStream para o som.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSGraphics"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGDirectDisplay"] }
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-screen-capture-kit = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+
+# Este crate pode usar `unsafe`: as APIs de captura do sistema (Windows Graphics Capture,
+# Direct3D 11, Win32, ScreenCaptureKit) só existem por FFI. Por isso ele não herda `unsafe_code = "forbid"`
 # do workspace; o lib.rs nega `unsafe` e só o módulo de cada sistema o libera.
 [lints.rust]
 unsafe_code = "deny"

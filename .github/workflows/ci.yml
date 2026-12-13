@@ -44,11 +44,12 @@ jobs:
           - nome: macOS Apple Silicon
             os: macos-latest
             alvo: aarch64-apple-darwin
-            macos_min: "11.0"
+            # ScreenCaptureKit com som: macOS 13 (Ventura) ou mais novo.
+            macos_min: "13.0"
           - nome: macOS Intel
             os: macos-latest
             alvo: x86_64-apple-darwin
-            macos_min: "10.15"
+            macos_min: "13.0"
             # Compila para Intel num Mac ARM; os testes não rodam porque o runner não é Intel.
             sem_testes: true
     env:
@@ -67,7 +68,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan-dev
+            libxrandr-dev libxi-dev libgl1-mesa-dev libvulkan-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libasound2-dev
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -92,3 +94,68 @@ jobs:
             target/${{ matrix.alvo }}/release/stream.exe
           if-no-files-found: error
           retention-days: 7
+
+  instalador-mac:
+    name: Instalador do macOS (.dmg)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: stream-aarch64-apple-darwin
+          path: binarios/arm
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: stream-x86_64-apple-darwin
+          path: binarios/intel
+
+      # Um executável só para Apple Silicon e Intel.
+      - name: Executável universal
+        run: |
+          lipo -create binarios/arm/stream binarios/intel/stream -output stream-universal
+          lipo -info stream-universal
+
+      - name: Montar o Stream.app e o .dmg
+        run: empacotar/macos/criar-dmg.sh stream-universal instalador
+
+      - name: Guardar o instalador
+        uses: actions/upload-artifact@v7
+        with:
+          name: Stream-macOS
+          path: instalador/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  instalador-windows:
+    name: Instalador do Windows (.exe)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: stream-x86_64-pc-windows-msvc
+          path: binarios
+
+      - name: Montar o instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $versao = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DVersao=$versao" "/DExecutavel=$PWD\binarios\stream.exe" "/DSaida=$PWD\instalador" empacotar\windows\stream.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Guardar o instalador
+        uses: actions/upload-artifact@v7
+        with:
+          name: Stream-Windows
+          path: instalador/*.exe
+          if-no-files-found: error
+          retention-days: 30

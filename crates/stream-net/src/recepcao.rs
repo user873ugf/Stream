@@ -16,7 +16,7 @@ use crate::encontro::{Canal, SituacaoEncontro};
 use crate::sessao::{
     self, Compartilhado, Entrada, EstadoSessao, Papel, Sessao, Sockets, TAMANHO_DA_FILA, travar,
 };
-use crate::{ConfigConexao, ErroRede, Pessoa};
+use crate::{CodecDeVideo, ConfigConexao, ErroRede, Pessoa};
 
 /// De quanto em quanto tempo repetir o pedido (e a resposta) enquanto não há notícia.
 const REPETIR: Duration = Duration::from_secs(4);
@@ -24,8 +24,10 @@ const REPETIR: Duration = Duration::from_secs(4);
 /// Sem nenhuma resposta de quem transmite por este tempo, desiste.
 const PRAZO_SEM_RESPOSTA: Duration = Duration::from_secs(45);
 
-/// Um quadro H.264 recebido (Annex B), na ordem em que chegou.
+/// Um quadro de vídeo recebido, na ordem em que chegou (H.264 e HEVC em Annex B, AV1 em OBUs).
 pub struct QuadroRecebido {
+    /// Codec negociado com quem transmite.
+    pub codec: CodecDeVideo,
     pub dados: Arc<[u8]>,
     /// `false` se faltou pacote antes dele: a imagem pode sair quebrada até o próximo
     /// quadro-chave (que já foi pedido).
@@ -66,6 +68,8 @@ pub struct EstadoRecepcao {
     pub anfitriao: Option<Pessoa>,
     pub encontro: SituacaoEncontro,
     pub codigo_seguranca: Option<String>,
+    /// Codec do vídeo que está chegando.
+    pub codec: Option<CodecDeVideo>,
     pub quadros: u64,
     pub bytes: u64,
 }
@@ -159,6 +163,7 @@ impl Recepcao {
             anfitriao: info.anfitriao.clone(),
             encontro: info.encontro.clone(),
             codigo_seguranca: estado.codigo_seguranca,
+            codec: estado.codec,
             quadros: estado.quadros,
             bytes: estado.bytes,
         }
@@ -322,7 +327,7 @@ fn rodar(
     let chave = efemera.chave_do_par(&efemera_dele, &convite.sala)?;
     let oferta = SdpOffer::from_sdp_string(&chave.decifrar(&oferta)?)
         .map_err(|e| ErroRede(format!("oferta inválida: {e}")))?;
-    let mut rtc = sessao::nova_rtc();
+    let mut rtc = sessao::nova_rtc(&config.codecs());
     let (fila, recebe) = mpsc::sync_channel(TAMANHO_DA_FILA);
     let sockets = Sockets::abrir(&mut rtc, &fila, config.usar_stun)?;
     let resposta = rtc

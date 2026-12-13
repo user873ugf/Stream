@@ -52,9 +52,10 @@ use ::windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-    eAVEncH264VProfile_High,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT709,
+    eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8,
 };
 use ::windows::Win32::System::Com::CoTaskMemFree;
 use ::windows::Win32::System::Variant::{
@@ -64,8 +65,38 @@ use ::windows::core::{GUID, HSTRING, Interface, PWSTR};
 use stream_capture::{ConsumidorGpu, QuadroGpu};
 
 use crate::{
-    Config, Destino, ErroGravacao, Pacote, Painel, bitrate_para, cabecalho_h264, tamanho_de_envio,
+    CodecDeVideo, Config, Destino, ErroGravacao, Pacote, Painel, bitrate_para, cabecalho_h264,
+    tamanho_de_envio,
 };
+
+/// Subtipo do Media Foundation de cada codec.
+fn subtipo(codec: CodecDeVideo) -> GUID {
+    match codec {
+        CodecDeVideo::Av1 => MFVideoFormat_AV1,
+        CodecDeVideo::H265 => MFVideoFormat_HEVC,
+        CodecDeVideo::H264 => MFVideoFormat_H264,
+    }
+}
+
+/// Perfil pedido ao encoder: High no H.264, Main (8 bits, 4:2:0) no HEVC e no AV1.
+fn perfil(codec: CodecDeVideo) -> u32 {
+    match codec {
+        CodecDeVideo::Av1 => eAVEncAV1VProfile_Main_420_8.0 as u32,
+        CodecDeVideo::H265 => eAVEncH265VProfile_Main_420_8.0 as u32,
+        CodecDeVideo::H264 => eAVEncH264VProfile_High.0 as u32,
+    }
+}
+
+/// Codecs com encoder de hardware registrado (de qualquer placa do PC).
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    if iniciar_media_foundation().is_err() {
+        return Vec::new();
+    }
+    CodecDeVideo::PREFERENCIA
+        .into_iter()
+        .filter(|&c| encoders_de_hardware(c).is_ok_and(|lista| !lista.is_empty()))
+        .collect()
+}
 
 type Resultado<T> = Result<T, String>;
 
@@ -213,8 +244,15 @@ impl Motor {
         // SAFETY: entrega o dispositivo válido com o token recebido acima.
         unsafe { gerenciador.ResetDevice(&device, token) }.map_err(texto)?;
 
-        let (transform, nome) = abrir_encoder(&device)?;
-        configurar_encoder(&transform, &gerenciador, largura, altura, fps, bitrate)?;
+        let (transform, nome) = abrir_encoder(&device, config.codec)?;
+        configurar_encoder(
+            &transform,
+            &gerenciador,
+            config.codec,
+            (largura, altura),
+            fps,
+            bitrate,
+        )?;
 
         painel.alterar(|e| {
             e.encoder = Some(nome);
@@ -233,9 +271,14 @@ impl Motor {
             .name("encoder".into())
             .spawn(move || {
                 let encoder = encoder;
-                if let Err(e) =
-                    laco_do_encoder(&encoder.0, recebe, destino, &painel_thread, duracao)
-                {
+                if let Err(e) = laco_do_encoder(
+                    &encoder.0,
+                    config.codec,
+                    recebe,
+                    destino,
+                    &painel_thread,
+                    duracao,
+                ) {
                     painel_thread.alterar(|est| est.erro = Some(e));
                 }
                 encoder.encerrar();
@@ -527,16 +570,15 @@ fn criar_texturas_nv12(
 
 // ---------------------------------------------------------------- encoder (MFT)
 
-/// Procura os encoders H.264 de hardware e abre o da mesma placa do dispositivo.
-fn abrir_encoder(device: &ID3D11Device) -> Resultado<(IMFTransform, String)> {
-    let fabricante = fabricante_da_placa(device);
+/// Os encoders de hardware que recebem NV12 e entregam o codec.
+fn encoders_de_hardware(codec: CodecDeVideo) -> Resultado<Vec<IMFActivate>> {
     let entrada = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
     let saida = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: subtipo(codec),
     };
     let mut lista: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut quantos = 0u32;
@@ -564,11 +606,18 @@ fn abrir_encoder(device: &ID3D11Device) -> Resultado<(IMFTransform, String)> {
         // SAFETY: libera o vetor alocado pelo MFTEnumEx (os itens já foram movidos).
         unsafe { CoTaskMemFree(Some(lista as *const _)) };
     }
+    Ok(ativadores)
+}
+
+/// Procura os encoders de hardware do codec e abre o da mesma placa do dispositivo.
+fn abrir_encoder(device: &ID3D11Device, codec: CodecDeVideo) -> Resultado<(IMFTransform, String)> {
+    let fabricante = fabricante_da_placa(device);
+    let mut ativadores = encoders_de_hardware(codec)?;
     if ativadores.is_empty() {
-        return Err(
-            "nenhum encoder H.264 de hardware encontrado (atualize o driver da placa de vídeo)"
-                .into(),
-        );
+        return Err(format!(
+            "nenhum encoder {} de hardware encontrado (atualize o driver da placa de vídeo)",
+            codec.nome()
+        ));
     }
 
     // O da mesma placa primeiro (em PCs com duas placas, o encoder tem que ser o da captura).
@@ -579,7 +628,7 @@ fn abrir_encoder(device: &ID3D11Device) -> Resultado<(IMFTransform, String)> {
     let mut ultimo_erro = String::new();
     for ativador in ativadores {
         let nome = texto_atributo(&ativador, &MFT_FRIENDLY_NAME_Attribute)
-            .unwrap_or_else(|| "encoder H.264 da placa".into());
+            .unwrap_or_else(|| format!("encoder {} da placa", codec.nome()));
         // SAFETY: cria o objeto descrito pelo ativador.
         match unsafe { ativador.ActivateObject::<IMFTransform>() } {
             Ok(t) => return Ok((t, nome)),
@@ -666,8 +715,8 @@ fn tipo_de_video(subtipo: &GUID, largura: u32, altura: u32, fps: u32) -> Resulta
 fn configurar_encoder(
     transform: &IMFTransform,
     gerenciador: &IMFDXGIDeviceManager,
-    largura: u32,
-    altura: u32,
+    codec: CodecDeVideo,
+    (largura, altura): (u32, u32),
     fps: u32,
     bitrate: u32,
 ) -> Resultado<()> {
@@ -699,16 +748,20 @@ fn configurar_encoder(
             let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variante_u32(0));
         }
 
-        let saida = tipo_de_video(&MFVideoFormat_H264, largura, altura, fps)?;
+        let saida = tipo_de_video(&subtipo(codec), largura, altura, fps)?;
         saida
             .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
             .map_err(texto)?;
         saida
-            .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+            .SetUINT32(&MF_MT_MPEG2_PROFILE, perfil(codec))
             .map_err(texto)?;
-        transform
-            .SetOutputType(0, &saida, 0)
-            .map_err(|e| format!("o encoder recusou {largura} × {altura}: {}", texto(e)))?;
+        if transform.SetOutputType(0, &saida, 0).is_err() {
+            // Alguns encoders AV1 e HEVC não aceitam o perfil escrito: deixa o padrão deles.
+            saida.DeleteItem(&MF_MT_MPEG2_PROFILE).map_err(texto)?;
+            transform
+                .SetOutputType(0, &saida, 0)
+                .map_err(|e| format!("o encoder recusou {largura} × {altura}: {}", texto(e)))?;
+        }
 
         let entrada = tipo_de_video(&MFVideoFormat_NV12, largura, altura, fps)?;
         let _ = entrada.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
@@ -757,6 +810,7 @@ impl EncoderThread {
 /// Atende os eventos do encoder até a fila de quadros fechar.
 fn laco_do_encoder(
     transform: &IMFTransform,
+    codec: CodecDeVideo,
     fila: Receiver<Entrada>,
     mut destino: Destino,
     painel: &Painel,
@@ -785,7 +839,7 @@ fn laco_do_encoder(
             unsafe { transform.ProcessInput(0, &amostra, 0) }
                 .map_err(|e| format!("o encoder recusou um quadro: {}", texto(e)))?;
         } else if tipo == METransformHaveOutput.0 as u32
-            && let Some(pacote) = pegar_saida(transform)?
+            && let Some(pacote) = pegar_saida(transform, codec)?
         {
             painel.alterar(|e| {
                 e.quadros += 1;
@@ -818,7 +872,7 @@ fn amostra_da_textura(entrada: &Entrada, duracao: i64) -> Resultado<IMFSample> {
 }
 
 /// Retira um pacote do encoder. `None` quando o encoder só trocou o formato de saída.
-fn pegar_saida(transform: &IMFTransform) -> Resultado<Option<Pacote>> {
+fn pegar_saida(transform: &IMFTransform, codec: CodecDeVideo) -> Resultado<Option<Pacote>> {
     // SAFETY: segue o contrato do ProcessOutput: um buffer de saída, com amostra nossa só se o
     // encoder não fornecer a dele; os campos ManuallyDrop são recuperados logo depois.
     unsafe {
@@ -873,6 +927,7 @@ fn pegar_saida(transform: &IMFTransform) -> Resultado<Option<Pacote>> {
             != 0;
         let tempo_100ns = amostra.GetSampleTime().unwrap_or(0);
         Ok(Some(Pacote {
+            codec,
             dados,
             tempo_100ns,
             chave,

@@ -1,4 +1,4 @@
-//! Sistemas sem captura nesta versão (Linux e macOS chegam numa fase seguinte).
+//! Sistemas sem captura (fora Windows, Linux e macOS).
 
 use std::marker::PhantomData;
 

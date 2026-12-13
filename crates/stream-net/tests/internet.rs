@@ -24,6 +24,7 @@ fn encontro_descentralizado_por_nostr() {
         identidade: Identidade::nova(),
         nome: nome.into(),
         usar_stun: true,
+        codecs: Vec::new(),
     };
     let inicio = Instant::now();
     let transmissao = Transmissao::iniciar(config("Ana")).unwrap();

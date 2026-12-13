@@ -1,4 +1,4 @@
-//! Sistemas sem som nesta versão (Linux e macOS por enquanto).
+//! Sistemas sem som (fora Windows, Linux e macOS).
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -14,9 +14,7 @@ pub fn suporta_som_de_aplicativo() -> bool {
 }
 
 pub fn listar_aplicativos() -> Result<Vec<AppComSom>, ErroAudio> {
-    Err(ErroAudio(
-        "o som ainda não funciona neste sistema (por enquanto só no Windows)".into(),
-    ))
+    Err(ErroAudio("o som não funciona neste sistema".into()))
 }
 
 pub fn processo_da_janela(_janela: isize) -> Option<(u32, String)> {
@@ -28,14 +26,12 @@ pub fn capturar(
     _controle: &Controle,
     _ao_capturar: &mut dyn FnMut(&[f32], i64, bool),
 ) -> Result<(), String> {
-    Err("o som ainda não funciona neste sistema (por enquanto só no Windows)".into())
+    Err("o som não funciona neste sistema".into())
 }
 
 /// Sem caixa de som: o som segue o mesmo caminho (fila, sincronia, volume) e é descartado.
 pub fn tocar(comum: &Comum) {
-    comum.definir_erro(Some(
-        "o som ainda não toca neste sistema (por enquanto só no Windows)".into(),
-    ));
+    comum.definir_erro(Some("o som não toca neste sistema".into()));
     let mut pcm = vec![0.0; AMOSTRAS_POR_PACOTE * CANAIS];
     while !comum.parar.load(Ordering::Relaxed) {
         comum.preencher(&mut pcm, Instant::now());

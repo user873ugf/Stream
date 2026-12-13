@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use stream_audio::{AppComSom, CapturaDeSom, FonteDeSom, PacoteDeAudio};
 use stream_capture::{Borda, Captura, ErroCaptura, Fonte, FonteId, Opcoes};
-use stream_encode::{Config, GravadorMp4, Painel, Resolucao};
+use stream_encode::{CodecDeVideo, Config, GravadorMp4, Grupo, Resolucao};
 use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Som, Transmissao};
 
 use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
@@ -49,8 +49,8 @@ pub struct Transmitir {
     captura: Option<Captura>,
     /// Resolução máxima do vídeo codificado.
     resolucao_envio: Resolucao,
-    /// Estado do encoder da captura atual.
-    painel: Option<Painel>,
+    /// Encoders da captura atual (um por codec que alguém está usando).
+    grupo: Option<Grupo>,
     medida: MedidaDoEncoder,
     /// Gravador do clipe de teste, usado pela thread do encoder.
     gravador: Arc<Mutex<Option<GravadorMp4>>>,
@@ -92,7 +92,7 @@ impl Transmitir {
             atual: None,
             captura: None,
             resolucao_envio: Resolucao::P1080,
-            painel: None,
+            grupo: None,
             medida: MedidaDoEncoder::default(),
             gravador: Arc::new(Mutex::new(None)),
             erro_gravacao: Arc::new(Mutex::new(None)),
@@ -130,11 +130,12 @@ impl Transmitir {
         let gravador = Arc::clone(&self.gravador);
         let erro_gravacao = Arc::clone(&self.erro_gravacao);
         let emissor = Arc::clone(&self.emissor);
-        let destino = Box::new(move |pacote: &stream_encode::Pacote| {
+        let destino: stream_encode::DestinoCompartilhado = Arc::new(move |pacote| {
             if let Some(emissor) = travar(&emissor).as_ref()
                 && emissor.tem_espectadores()
             {
                 emissor.enviar(&Quadro {
+                    codec: pacote.codec,
                     dados: pacote.dados.as_slice().into(),
                     tempo_100ns: pacote.tempo_100ns,
                     chave: pacote.chave,
@@ -152,7 +153,9 @@ impl Transmitir {
             resolucao: self.resolucao_envio,
             ..Config::default()
         };
-        let (codificador, painel) = stream_encode::codificador(config, destino);
+        let grupo = Grupo::default();
+        grupo.definir_codecs(&self.codecs_necessarios());
+        let codificador = stream_encode::codificadores(config, grupo.clone(), destino);
 
         let opcoes = Opcoes {
             mostrar_borda: self.perfil.borrow().configuracoes.mostrar_borda,
@@ -161,11 +164,26 @@ impl Transmitir {
         match Captura::iniciar(fonte.id, opcoes, ao_chegar, Some(codificador)) {
             Ok(captura) => {
                 self.captura = Some(captura);
-                self.painel = Some(painel);
+                self.grupo = Some(grupo);
                 self.atual = Some(fonte.clone());
             }
             Err(e) => self.erro = Some(format!("Não deu para capturar \"{}\": {e}.", fonte.nome)),
         }
+    }
+
+    /// Codecs que precisam de encoder agora: os das pessoas assistindo e o H.264, que fica
+    /// sempre ligado quando ninguém assiste (mostra a placa funcionando) e enquanto grava o
+    /// clipe de teste (o .mp4 é H.264).
+    fn codecs_necessarios(&self) -> Vec<CodecDeVideo> {
+        let mut codecs = self
+            .transmissao
+            .as_ref()
+            .map(Transmissao::codecs_em_uso)
+            .unwrap_or_default();
+        if codecs.is_empty() || self.gravando.is_some() {
+            codecs.push(CodecDeVideo::H264);
+        }
+        codecs
     }
 
     /// Para tudo: a captura e a transmissão.
@@ -180,7 +198,7 @@ impl Transmitir {
         self.som_aberto = None;
         self.erro_som = None;
         self.captura = None;
-        self.painel = None;
+        self.grupo = None;
         self.medida = MedidaDoEncoder::default();
         self.atual = None;
         self.previa = None;
@@ -232,11 +250,15 @@ impl Transmitir {
         let ctx = ui.ctx().clone();
         self.receber_quadro(&ctx);
         self.atualizar_som();
+        // Um encoder para cada codec que alguém está usando (e o H.264 para o clipe de teste).
+        if let Some(grupo) = &self.grupo {
+            grupo.definir_codecs(&self.codecs_necessarios());
+        }
         // Alguém entrou ou perdeu pacotes: o próximo quadro sai como quadro-chave.
-        if let (Some(transmissao), Some(painel)) = (&self.transmissao, &self.painel)
+        if let (Some(transmissao), Some(grupo)) = (&self.transmissao, &self.grupo)
             && transmissao.quadro_chave_pedido()
         {
-            painel.pedir_quadro_chave();
+            grupo.pedir_quadro_chave();
         }
         let mut acao = Acao::Nenhuma;
 
@@ -267,8 +289,14 @@ impl Transmitir {
         let fontes = match &self.fontes {
             Ok(fontes) => fontes.clone(),
             Err(ErroCaptura::NaoSuportado) => {
-                ui.label("A captura de tela ainda não funciona neste sistema.");
-                ui.weak("Por enquanto só no Windows; Linux e macOS vêm numa fase seguinte.");
+                ui.label("A captura de tela não funciona neste sistema.");
+                ui.weak(if cfg!(target_os = "linux") {
+                    "No Linux ela precisa de uma sessão gráfica (X11 ou Wayland) e do GStreamer."
+                } else if cfg!(target_os = "macos") {
+                    "No Mac ela precisa do macOS 12.3 ou mais novo."
+                } else {
+                    "O Stream captura a tela no Windows, no Linux e no macOS."
+                });
                 return;
             }
             Err(e) => {
@@ -399,10 +427,27 @@ impl Transmitir {
         // Atualiza a tela a cada 0,1 s para os números e o tempo do clipe andarem.
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         self.conferir_clipe();
-        let Some(painel) = &self.painel else {
+        let Some(grupo) = &self.grupo else {
             return;
         };
-        let estado = painel.estado();
+        // O encoder do melhor codec em uso aparece na linha; os outros, no texto de ajuda.
+        let paineis: Vec<_> = grupo
+            .paineis()
+            .into_iter()
+            .map(|(_, p)| p.estado())
+            .collect();
+        let Some(estado) = paineis.first().cloned() else {
+            return;
+        };
+        let outros: Vec<String> = paineis
+            .iter()
+            .skip(1)
+            .map(|e| match (&e.erro, &e.encoder) {
+                (Some(erro), _) => format!("{}: {erro}", nome_do_codec(e.codec)),
+                (None, Some(encoder)) => encoder.clone(),
+                (None, None) => format!("{}: abrindo…", nome_do_codec(e.codec)),
+            })
+            .collect();
         self.medida.atualizar(estado.quadros, estado.bytes);
 
         let mut nova_resolucao = self.resolucao_envio;
@@ -420,7 +465,10 @@ impl Transmitir {
             if let Some(erro) = &estado.erro {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    format!("Codificação na placa de vídeo indisponível: {erro}."),
+                    format!(
+                        "Codificação {} na placa de vídeo indisponível: {erro}.",
+                        nome_do_codec(estado.codec)
+                    ),
                 );
             } else if let Some(encoder) = &estado.encoder {
                 ui.add(
@@ -435,9 +483,18 @@ impl Transmitir {
                 )
                 .on_hover_text(format!(
                     "Taxa pedida ao encoder: {}. Com a tela parada o encoder gasta menos.\n\
-                     Quadros pulados por estarem chegando rápido demais: {}.",
+                     Quadros pulados por estarem chegando rápido demais: {}.{}",
                     megabits(f64::from(estado.bitrate_alvo)),
-                    estado.descartados
+                    estado.descartados,
+                    if outros.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\nOutros encoders ligados (cada pessoa recebe o melhor codec que \
+                             o PC dela decodifica): {}.",
+                            outros.join("; ")
+                        )
+                    }
                 ));
             } else {
                 ui.weak("Abrindo o encoder da placa de vídeo…");
@@ -643,7 +700,7 @@ impl Transmitir {
         if !stream_audio::suportado() {
             ui.horizontal(|ui| {
                 ui.label("Som:");
-                ui.weak("o som ainda não funciona neste sistema (por enquanto só no Windows).");
+                ui.weak(format!("{}.", stream_audio::MENSAGEM_SEM_SOM));
             });
             return;
         }
@@ -681,9 +738,10 @@ impl Transmitir {
                             ui.selectable_value(&mut nova, escolha, texto);
                         }
                     } else {
-                        ui.weak(
-                            "Som de um aplicativo só: precisa do Windows 10 2004 ou mais novo.",
-                        );
+                        ui.weak(format!(
+                            "Som de um aplicativo só: {}.",
+                            stream_audio::REQUISITO_DO_SOM_DE_APLICATIVO
+                        ));
                     }
                 });
             abriu = resposta.response.clicked();
@@ -751,7 +809,8 @@ impl Transmitir {
     }
 
     fn abrir_transmissao(&mut self) {
-        let conexao = self.perfil.borrow().conexao();
+        let mut conexao = self.perfil.borrow().conexao();
+        conexao.codecs = stream_encode::codecs_suportados();
         match Transmissao::iniciar(conexao) {
             Ok(t) => {
                 *travar(&self.emissor) = Some(t.emissor());
@@ -920,6 +979,10 @@ pub fn texto_da_situacao(situacao: &SituacaoEncontro, modo: &str) -> String {
     }
 }
 
+fn nome_do_codec(codec: Option<CodecDeVideo>) -> &'static str {
+    codec.map_or("de vídeo", CodecDeVideo::nome)
+}
+
 fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
     let quem = format!(
         "• {} ({})",
@@ -933,8 +996,12 @@ fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
         .as_deref()
         .map(|c| format!(" · código de segurança {c}"))
         .unwrap_or_default();
+    let codec = espectador
+        .codec
+        .map(|c| format!(" · {}", c.nome()))
+        .unwrap_or_default();
     format!(
-        "{quem} · assistindo, conexão direta e cifrada{codigo} · {:.0} quadros/s · {}",
+        "{quem} · assistindo, conexão direta e cifrada{codigo}{codec} · {:.0} quadros/s · {}",
         taxa.quadros_por_segundo,
         megabits(taxa.bits_por_segundo)
     )
@@ -996,14 +1063,21 @@ fn proximo_arquivo_de_teste() -> std::io::Result<PathBuf> {
     }
 }
 
-/// Abre o Explorador de Arquivos com o arquivo selecionado.
+/// Abre a pasta do arquivo (no Windows e no Mac, com o arquivo selecionado).
 fn abrir_pasta_com(caminho: &std::path::Path) {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer")
         .arg(format!("/select,{}", caminho.display()))
         .spawn();
-    #[cfg(not(windows))]
-    let _ = caminho;
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open")
+        .arg("-R")
+        .arg(caminho)
+        .spawn();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Some(pasta) = caminho.parent() {
+        let _ = std::process::Command::new("xdg-open").arg(pasta).spawn();
+    }
 }
 
 /// "a janela fechou" → "A janela fechou."

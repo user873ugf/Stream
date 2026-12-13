@@ -5,8 +5,9 @@
 - Cada fase em um branch próprio com pull request para revisão; uma mudança = um commit.
 - Workspace Cargo em `crates/`: `stream-app` (interface), `stream-core` (lógica sem interface) e
   `stream-capture` (captura de tela: `listar_fontes`, `Captura::iniciar`, `ultimo_quadro`; um módulo por
-  sistema, hoje `win.rs` com Windows Graphics Capture e `outros.rs` respondendo "não suportado").
-- `unsafe` proibido no workspace (`unsafe_code = "forbid"`). Só o `stream-capture` tem lints próprios:
+  sistema: `win.rs` com Windows Graphics Capture, `linux/` com GStreamer, `mac.rs` com ScreenCaptureKit e
+  `outros.rs` respondendo "não suportado").
+- `unsafe` proibido no workspace (`unsafe_code = "forbid"`). O `stream-capture` tem lints próprios:
   `unsafe` negado no crate e liberado no módulo de cada sistema, com um comentário `SAFETY:` em cada bloco.
 - A captura no Windows mantém o MTA do COM vivo (`CoIncrementMTAUsage`); sem isso o app cai ao parar uma captura.
 - A janela do app é excluída de qualquer captura (`esconder_da_captura(hwnd, esconder)`, `WDA_EXCLUDEFROMCAPTURE`;
@@ -76,3 +77,24 @@
   60 para ~7 quadros/s ou as threads travam.
 - Antes de commitar: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - O usuário testa com `cargo watch -x run` no Windows; Linux e macOS são conferidos pelo CI.
+- Codec (fase 6): `stream_core::CodecDeVideo` (AV1 > HEVC > H.264). `ConfigConexao::codecs` = o que este PC
+  codifica (quem transmite) ou decodifica (quem assiste); a resposta SDP fica com os comuns e quem transmite usa o
+  melhor. Um encoder por codec em uso (`stream_encode::Grupo`/`codificadores`), na mesma captura; o
+  `Emissor` manda a cada pessoa só os pacotes do codec dela. `Decodificador::enviar(codec, dados)` reabre ao
+  trocar de codec. `GravadorMp4` só grava H.264.
+- Linux (fase 6, sem `unsafe`): GStreamer 0.25 em captura (`ximagesrc` + x11rb no X11; portal ScreenCast do
+  `ashpd` + `pipewiresrc` no Wayland, fonte única "Tela ou janela"), encoder (VA, NVENC, x264/openh264; HEVC e
+  AV1 só na placa, x265/svtav1 só com `STREAM_TESTE_SOFTWARE`), decoder e som (`pulsesrc` no monitor da saída
+  ou `pipewiresrc target-object` do nó do aplicativo, achado no `pw-dump`). Relógio: `CLOCK_MONOTONIC` em 100 ns.
+  Caixa de som no Linux e no Mac: `stream-audio/src/caixa_cpal.rs` (cpal). Atenção: `try_pull_sample(None)`
+  espera para sempre.
+- macOS (fase 6, macOS 13+, objc2 0.6): `stream-capture/src/mac.rs` (ScreenCaptureKit; `QuadroGpu` tem o
+  `CVPixelBuffer` BGRA; o filtro do monitor tira o próprio app quando "esconder" está ligado; o módulo é
+  público porque o som usa `conteudo`, `filtro_do_monitor` e `Fluxo`), `stream-audio/src/mac.rs` (som do
+  SCStream de um monitor, 2 × 2 pixels; app só = filtro incluindo o app), `stream-encode/src/mac.rs`
+  (VideoToolbox H.264/HEVC; `VTPixelTransferSession` reduz com faixas pretas para NV12 BT.709; saída AVCC vira
+  Annex B) com `gravador_mp4.rs` (crate `mp4`), `stream-decode/src/mac.rs` (VideoToolbox, NV12 →
+  `nv12_para_rgba`). Relógio: host time em 100 ns. Instalador: `empacotar/macos/criar-dmg.sh` (app universal
+  com `lipo`, assinatura ad hoc, `.dmg` sem assinatura da Apple), job "Instalador do macOS" do CI. Daqui só dá
+  para conferir com `cargo clippy --target aarch64-apple-darwin` (fora `stream-net`/`stream-app`, que
+  precisam do aws-lc); o resto quem confere é o CI no Mac.

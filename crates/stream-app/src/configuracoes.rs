@@ -253,6 +253,11 @@ impl Configuracoes {
              Desligado, quem assiste vê o Stream, e a prévia de um monitor mostra a prévia \
              dentro dela.",
         );
+        if cfg!(target_os = "macos") {
+            ui.weak(
+                "No Mac, a transmissão do Stream nunca mostra o Stream. Nos outros programas                  depende da versão do macOS: a partir do macOS 15 alguns (como o OBS) podem                  continuar vendo a janela.",
+            );
+        }
         match &self.janela_na_captura {
             Some(Ok(JanelaNaCaptura::Preta)) => {
                 ui.colored_label(
@@ -267,9 +272,26 @@ impl Configuracoes {
                     format!("Não deu para mudar: {erro}."),
                 );
             }
+            Some(Ok(JanelaNaCaptura::Visivel))
+                if self.perfil.borrow().configuracoes.esconder_da_captura =>
+            {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Este sistema não deixa esconder uma janela da captura de tela: se você \
+                     transmitir o monitor inteiro, o Stream aparece. Prefira transmitir uma \
+                     janela.",
+                );
+            }
             _ => {}
         }
         ui.add_space(6.0);
+        // A borda amarela é coisa do Windows.
+        if !cfg!(windows) {
+            if mudou {
+                self.salvar();
+            }
+            return;
+        }
 
         let pode_tirar = stream_capture::borda_pode_ser_desligada();
         {
