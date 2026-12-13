@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# WebRTC "sans I/O" (ICE, DTLS-SRTP, RTP do H.264). Criptografia em Rust puro (RustCrypto):
-# compila igual em todos os sistemas, sem OpenSSL nem CMake.
+# WebRTC "sans I/O" (ICE, DTLS-SRTP, RTP do H.264). Criptografia do RustCrypto, sem OpenSSL;
+# só o certificado DTLS é gerado com o aws-lc (que compila sozinho, sem CMake).
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 # Buffers maiores nos sockets UDP: um quadro-chave chega em centenas de pacotes de uma vez.
 socket2 = "0.6"

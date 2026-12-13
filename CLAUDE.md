@@ -15,7 +15,7 @@
   pretas) → encoder H.264 de hardware do Media Foundation (MFT assíncrono, thread própria). `GravadorMp4` grava
   os pacotes sem recodificar. O dispositivo D3D11 é o da captura (suporte a vídeo + proteção multithread).
 - `stream-encode` também tem `Painel::pedir_quadro_chave()` (CODECAPI_AVEncVideoForceKeyFrame).
-- `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL). Quem
+- `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL; o certificado usa aws-lc). Quem
   transmite (`Transmissao`) escuta TCP na porta 47800+ só para trocar SDP (mensagens com tamanho de 4 bytes;
   `STREAM/1`, `OK`, `ERRO`) e saber quando alguém sai; o vídeo vai por UDP com ICE + DTLS-SRTP. Cada sessão é
   uma thread que dorme numa fila única (`Entrada`: pacotes UDP das threads de leitura, quadros, parar); um
