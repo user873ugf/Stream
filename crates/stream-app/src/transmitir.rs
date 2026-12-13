@@ -289,8 +289,12 @@ impl Transmitir {
         let fontes = match &self.fontes {
             Ok(fontes) => fontes.clone(),
             Err(ErroCaptura::NaoSuportado) => {
-                ui.label("A captura de tela ainda não funciona neste sistema.");
-                ui.weak("Por enquanto só no Windows; Linux e macOS vêm numa fase seguinte.");
+                ui.label("A captura de tela não funciona neste sistema.");
+                ui.weak(if cfg!(target_os = "linux") {
+                    "No Linux ela precisa de uma sessão gráfica (X11 ou Wayland) e do GStreamer."
+                } else {
+                    "O Stream captura a tela no Windows, no Linux e no macOS."
+                });
                 return;
             }
             Err(e) => {
@@ -694,7 +698,7 @@ impl Transmitir {
         if !stream_audio::suportado() {
             ui.horizontal(|ui| {
                 ui.label("Som:");
-                ui.weak("o som ainda não funciona neste sistema (por enquanto só no Windows).");
+                ui.weak(format!("{}.", stream_audio::MENSAGEM_SEM_SOM));
             });
             return;
         }
@@ -732,9 +736,10 @@ impl Transmitir {
                             ui.selectable_value(&mut nova, escolha, texto);
                         }
                     } else {
-                        ui.weak(
-                            "Som de um aplicativo só: precisa do Windows 10 2004 ou mais novo.",
-                        );
+                        ui.weak(format!(
+                            "Som de um aplicativo só: {}.",
+                            stream_audio::REQUISITO_DO_SOM_DE_APLICATIVO
+                        ));
                     }
                 });
             abriu = resposta.response.clicked();
