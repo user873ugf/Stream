@@ -11,7 +11,8 @@ Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
 | `crates/stream-core` | Partes comuns sem interface. Codificação e rede entram aqui nas próximas fases. |
 | `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows pronto (Windows Graphics Capture); Linux e macOS numa fase seguinte. |
 | `crates/stream-encode` | Codificação H.264 no encoder de hardware da placa de vídeo (NVENC, AMF ou Quick Sync, pelo Media Foundation), sem o quadro sair da GPU. Grava clipes .mp4 de teste. |
-| `crates/stream-net` | Rede: conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE, DTLS-SRTP), com o código `IP:porta` da transmissão. |
+| `crates/stream-net` | Rede: convite curto, sala de espera, identidade e conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE com STUN, DTLS-SRTP). |
+| `crates/stream-signal` | Servidor de encontro (opcional): junta quem transmite e quem assiste e repassa mensagens cifradas. Protocolo em `crates/stream-signal/PROTOCOLO.md`. |
 | `crates/stream-decode` | Decodificação H.264 de quem assiste, na placa de vídeo (DXVA, pelo Media Foundation) ou no processador. |
 | `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel). |
 
@@ -50,29 +51,73 @@ vídeo codificado em `Vídeos\Stream\teste-1.mp4` (depois `teste-2.mp4`...); **A
 Esse botão é só para testar: ele aparece apenas no `cargo run` (build de desenvolvimento) e some na versão de
 lançamento (`cargo build --release`). O app final não grava nada.
 
+### Como as pessoas se acham (modo de encontro)
+
+Quem transmite recebe um **convite** curto, por exemplo `k7m2-q9xa-4rtz-p8wd`, e manda para os amigos. O
+convite não tem o seu IP. Para os dois PCs se acharem, o app usa um **modo de encontro**, escolhido em
+**Configurações** (os dois lados precisam usar o mesmo):
+
+- **Descentralizado (padrão)**: usa relays Nostr públicos (servidores abertos de mensagens, mantidos por
+  várias pessoas). Não precisa de nenhum servidor do Stream; funciona assim que o app abre.
+- **Servidor próprio**: o endereço de um servidor `stream-signal` (deste repositório) que você hospeda.
+  Veja como rodar e o protocolo em `crates/stream-signal/PROTOCOLO.md`.
+- **Servidor padrão do Stream**: ainda desligado, porque não há um servidor público hospedado.
+
+Em todos os modos o servidor ou os relays só repassam mensagens **cifradas com a chave do convite**: não
+sabem quem é quem, não veem o IP de ninguém e não conseguem forjar nem trocar mensagens. Quem transmite
+**aprova cada pessoa** (sala de espera) antes de qualquer endereço ser enviado, e só para ela. Tudo é assinado
+com a **identidade** de cada PC (aparece em Configurações, ex.: `7f3k-q2m9`); o app lembra quem você já
+aceitou e avisa se alguém aparecer com o mesmo nome e outra identidade. O vídeo vai direto de um PC para o
+outro, cifrado (DTLS-SRTP), e o **código de segurança** de 6 dígitos tem que ser igual nos dois lados.
+
+Para atravessar o roteador de casa o app pergunta o endereço público a servidores **STUN** do Google e da
+Cloudflare (dá para desligar em Configurações). Limitação: em redes com **NAT simétrico** (algumas redes 4G e
+de empresas) a conexão direta pode não abrir; resolver isso exigiria um relay (TURN), que este app não usa.
+
 ### Testar a transmissão com duas janelas no mesmo PC
 
 1. Abra o app duas vezes. Com o `cargo watch -x run` já rodando num terminal, abra outro terminal na pasta do
    projeto e rode `cargo run` (ou rode `target\debug\stream.exe` duas vezes).
 2. Na primeira janela: **Transmitir**, escolha um monitor ou uma janela e clique em **Abrir transmissão**.
-   Aparece o **Código para assistir**: um para outro PC da rede (ex.: `192.168.0.10:47800`) e um para este PC
-   (`127.0.0.1:47800`). Se o Windows perguntar sobre o firewall, clique em **Permitir acesso** (sem isso só o
-   teste no mesmo PC funciona).
-3. Na segunda janela: **Assistir**. O código `127.0.0.1:47800` já vem preenchido; clique em **Conectar**.
-4. Em um ou dois segundos o vídeo aparece. A linha de cima mostra "Conexão direta e cifrada", o **código de
-   segurança** (6 dígitos), o tamanho, os quadros por segundo, a taxa e se a decodificação é na placa de vídeo.
-   Na primeira janela a pessoa aparece em **Amigos** com o mesmo código de segurança: se os dois forem iguais,
-   ninguém se meteu no meio da conexão.
-5. **Tela cheia** (ou duplo clique no vídeo) amplia; **Esc** volta. **Sair** desconecta; **Encerrar transmissão**
-   (ou **Parar**) fecha para todos.
+   Aparece o **Convite** e, ao lado, se o encontro conectou (ex.: "3 de 4 relays conectados"). Clique em
+   **Copiar**. Se o Windows perguntar sobre o firewall, clique em **Permitir acesso**.
+3. Na segunda janela: **Assistir**, cole o convite (Ctrl+V) e clique em **Conectar**. Ela mostra "Na sala de
+   espera: esperando ... aprovar".
+4. Na primeira janela aparece "**... quer assistir**", com a identidade da pessoa e se é a primeira vez.
+   Clique em **Aceitar** (ou **Recusar**).
+5. Em um ou dois segundos o vídeo aparece. A linha de cima mostra de quem é a transmissão, "conexão direta e
+   cifrada" e o **código de segurança**; na primeira janela a pessoa aparece com o mesmo código.
+6. **Tela cheia** (ou duplo clique no vídeo) amplia; **Esc** volta. **Sair** desconecta; **Remover** tira uma
+   pessoa; **Encerrar transmissão** (ou **Parar**) fecha para todos.
 
-Até 3 pessoas podem assistir ao mesmo tempo. Para testar com outro PC da mesma rede, use o código da rede
-local. Pela internet (fora da rede de casa) e convite por link chegam na fase 4.
+No mesmo PC as duas janelas usam a mesma identidade (é o mesmo usuário), então o nome aparece igual dos dois
+lados; isso é normal no teste.
 
-Também há um teste sem interface, que captura o monitor, transmite para uma recepção no mesmo PC e decodifica:
+**Testar com o servidor próprio no mesmo PC** (sem depender da internet): num terceiro terminal rode
+
+```powershell
+cargo run -p stream-signal
+```
+
+Nas duas janelas, em **Configurações**, escolha **Servidor próprio**, endereço `127.0.0.1:47900`, clique em
+**Testar conexão** (deve dizer "Conectado ao servidor") e volte. Depois siga os passos acima.
+
+**Com outro PC** (na mesma rede ou pela internet): os dois no mesmo modo de encontro; mande o convite por
+mensagem e aceite o pedido quando aparecer. Para o servidor próprio ser alcançado de fora, ele precisa estar
+num endereço público (um VPS, ou a porta 47900 aberta no roteador).
+
+Até 3 pessoas podem assistir ao mesmo tempo.
+
+Também há testes sem interface. O primeiro captura o monitor, transmite para uma recepção no mesmo PC (com
+convite e aprovação, por um servidor de encontro aberto no próprio teste) e decodifica; o segundo conecta
+pela internet de verdade, usando os relays Nostr e STUN:
 
 ```powershell
 cargo run --example ponta_a_ponta -- 8
+```
+
+```powershell
+cargo test -p stream-net --test internet -- --ignored --nocapture
 ```
 
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
@@ -103,4 +148,5 @@ O CI roda os mesmos comandos em todos os sistemas a cada pull request.
 O desenvolvimento segue fases, cada uma num branch com pull request para revisão.
 A fase 1 fez o esqueleto. A fase 2 fez a captura de monitor e janela no Windows com prévia local e a
 codificação H.264 na placa de vídeo. A fase 3 fez a transmissão direta e cifrada entre dois PCs (WebRTC) e o
-visualizador com decodificação na placa. A fase 4 traz o convite por link, a sala de espera e a identidade.
+visualizador com decodificação na placa. A fase 4 trouxe o convite sem IP, o encontro por servidor ou
+descentralizado (Nostr), a sala de espera, a identidade e o STUN.
