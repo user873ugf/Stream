@@ -1,0 +1,39 @@
+[package]
+name = "stream-audio"
+description = "Som do Stream: captura (um aplicativo só ou o PC inteiro), Opus e reprodução sincronizada com o vídeo."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Opus em Rust puro: sem C, sem CMake, sem biblioteca do sistema.
+opus-pure = "0.2.6"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# A macro `implement` (o aviso de "interface de som pronta" do Windows) usa o windows-core.
+windows-core = "0.62"
+
+# Como o stream-capture: WASAPI só existe por FFI. `unsafe` negado no crate e liberado só no
+# módulo do Windows, com SAFETY em cada bloco.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

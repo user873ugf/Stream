@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stream-core", "crates/stream-capture", "crates/stream-encode", "crates/stream-decode", "crates/stream-net", "crates/stream-signal", "crates/stream-app"]
+members = ["crates/stream-core", "crates/stream-capture", "crates/stream-audio", "crates/stream-encode", "crates/stream-decode", "crates/stream-net", "crates/stream-signal", "crates/stream-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ repository = "https://github.com/user873ugf/Stream"
 [workspace.dependencies]
 stream-core = { path = "crates/stream-core" }
 stream-capture = { path = "crates/stream-capture" }
+stream-audio = { path = "crates/stream-audio" }
 stream-encode = { path = "crates/stream-encode" }
 stream-decode = { path = "crates/stream-decode" }
 stream-net = { path = "crates/stream-net" }
@@ -34,6 +35,10 @@ opt-level = 2
 opt-level = 3
 
 [profile.dev.package.stream-encode]
+opt-level = 3
+
+# Codifica e mistura o som amostra por amostra (48 000 por segundo, em cada canal).
+[profile.dev.package.stream-audio]
 opt-level = 3
 
 # Converte cada quadro recebido de NV12 para RGBA na CPU.
