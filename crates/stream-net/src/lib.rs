@@ -19,6 +19,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 
+pub use stream_core::CodecDeVideo;
+
 pub mod encontro;
 mod recepcao;
 mod sessao;
@@ -41,6 +43,22 @@ pub struct ConfigConexao {
     pub nome: String,
     /// Perguntar o endereço público a servidores STUN (para conectar redes diferentes).
     pub usar_stun: bool,
+    /// Codecs de vídeo que este PC consegue usar: quem transmite lista os que sabe
+    /// **codificar**, quem assiste os que sabe **decodificar**. A sessão usa o melhor em comum
+    /// (AV1, depois HEVC, depois H.264). Vazio vale como só H.264.
+    pub codecs: Vec<CodecDeVideo>,
+}
+
+impl ConfigConexao {
+    /// Os codecs desta ponta, do melhor para o pior (H.264 se a lista estiver vazia).
+    fn codecs(&self) -> Vec<CodecDeVideo> {
+        let codecs = CodecDeVideo::ordenar(&self.codecs);
+        if codecs.is_empty() {
+            vec![CodecDeVideo::H264]
+        } else {
+            codecs
+        }
+    }
 }
 
 /// Uma pessoa do outro lado: o nome que ela escolheu e a identidade (chave pública).
@@ -55,9 +73,12 @@ pub struct Pessoa {
 /// Quantas pessoas podem assistir ao mesmo tempo.
 pub const MAX_ESPECTADORES: usize = 3;
 
-/// Um quadro H.264 (Annex B, com códigos de início) para enviar.
+/// Um quadro de vídeo para enviar: H.264 e HEVC em Annex B (com códigos de início), AV1 em
+/// OBUs com tamanho (o formato "low overhead" que os encoders entregam).
 #[derive(Clone)]
 pub struct Quadro {
+    /// Só as sessões que negociaram este codec recebem o quadro.
+    pub codec: CodecDeVideo,
     pub dados: Arc<[u8]>,
     /// Momento do quadro, em unidades de 100 ns.
     pub tempo_100ns: i64,
@@ -68,6 +89,7 @@ pub struct Quadro {
 impl fmt::Debug for Quadro {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Quadro")
+            .field("codec", &self.codec)
             .field("bytes", &self.dados.len())
             .field("tempo_100ns", &self.tempo_100ns)
             .field("chave", &self.chave)

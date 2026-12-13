@@ -78,11 +78,12 @@ impl Assistir {
             Arc::clone(&reprodutor),
             Arc::clone(&reprodutor),
         );
-        let conexao = self.perfil.borrow().conexao();
+        let mut conexao = self.perfil.borrow().conexao();
+        conexao.codecs = stream_decode::codecs_suportados();
         let ao_receber = Box::new(move |q: stream_net::QuadroRecebido| {
             // O som usa a chegada de cada quadro para sair junto com a imagem.
             r_video.video_chegou(q.tempo_100ns, q.chegada);
-            d.enviar(q.dados);
+            d.enviar(q.codec, q.dados);
         });
         let ao_receber_som = Box::new(move |s: stream_net::SomRecebido| {
             r_som.som_chegou(&s.dados, s.tempo_100ns, s.chegada);
@@ -499,6 +500,9 @@ impl Assistir {
                         "{} × {}",
                         decodificador.largura, decodificador.altura
                     ));
+                }
+                if let Some(codec) = decodificador.codec {
+                    partes.push(codec.nome().to_string());
                 }
                 partes.push(format!("{:.0} quadros/s", conexao.medidor.por_segundo()));
                 let som = conexao.reprodutor.estado();

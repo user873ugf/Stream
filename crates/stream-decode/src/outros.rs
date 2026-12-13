@@ -1,11 +1,15 @@
 //! Sistemas sem decodificador ainda (Linux e macOS chegam numa fase seguinte).
 
-use crate::QuadroDecodificado;
+use crate::{CodecDeVideo, QuadroDecodificado};
+
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    Vec::new()
+}
 
 pub struct Motor;
 
 impl Motor {
-    pub fn abrir() -> Result<Self, String> {
+    pub fn abrir(_codec: CodecDeVideo) -> Result<Self, String> {
         Err("a decodificação de vídeo ainda não funciona neste sistema".into())
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "stream-encode"
-description = "Codificação de vídeo do Stream (H.264 na placa de vídeo), com um módulo por sistema."
+description = "Codificação de vídeo do Stream (H.264, HEVC e AV1 na placa de vídeo), com um módulo por sistema."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+stream-core.workspace = true
 stream-capture.workspace = true
 
 [target.'cfg(windows)'.dependencies]

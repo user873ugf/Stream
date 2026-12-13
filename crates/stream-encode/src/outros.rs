@@ -2,7 +2,11 @@
 
 use stream_capture::{ConsumidorGpu, QuadroGpu};
 
-use crate::{Config, Destino, ErroGravacao, Pacote, Painel};
+use crate::{CodecDeVideo, Config, Destino, ErroGravacao, Pacote, Painel};
+
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    Vec::new()
+}
 
 pub struct Codificador;
 

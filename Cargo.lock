@@ -4165,6 +4165,7 @@ version = "0.1.0"
 name = "stream-decode"
 version = "0.1.0"
 dependencies = [
+ "stream-core",
  "windows",
 ]
 
@@ -4173,6 +4174,7 @@ name = "stream-encode"
 version = "0.1.0"
 dependencies = [
  "stream-capture",
+ "stream-core",
  "windows",
 ]
 
@@ -4193,6 +4195,7 @@ dependencies = [
  "sha2",
  "socket2",
  "str0m",
+ "stream-core",
  "stream-signal",
  "tungstenite",
  "x25519-dalek",

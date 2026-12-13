@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use stream_net::{
-    ConfigConexao, Encontro, FaseRecepcao, Identidade, Quadro, Recepcao, Som, Transmissao,
+    CodecDeVideo, ConfigConexao, Encontro, FaseRecepcao, Identidade, Quadro, Recepcao, Som,
+    Transmissao,
 };
 use stream_signal::Servidor;
 
@@ -23,6 +24,7 @@ fn quadro_falso(n: u32, chave: bool, tamanho: usize) -> Quadro {
     // Bytes que nunca formam um código de início (00 00 01).
     dados.extend((0..tamanho).map(|i| ((i as u32 + n) % 250 + 1) as u8));
     Quadro {
+        codec: CodecDeVideo::H264,
         dados: dados.into(),
         tempo_100ns: i64::from(n) * 166_667,
         chave,
@@ -48,6 +50,7 @@ fn config(servidor: &Servidor, nome: &str) -> ConfigConexao {
         identidade: Identidade::nova(),
         nome: nome.into(),
         usar_stun: false,
+        codecs: Vec::new(),
     }
 }
 
@@ -278,6 +281,7 @@ fn servidor_fora_do_ar_aparece_na_situacao() {
         identidade: Identidade::nova(),
         nome: "Ana".into(),
         usar_stun: false,
+        codecs: Vec::new(),
     };
     let transmissao = Transmissao::iniciar(config.clone()).unwrap();
     assert!(esperar(Duration::from_secs(10), || transmissao
@@ -288,4 +292,143 @@ fn servidor_fora_do_ar_aparece_na_situacao() {
         endereco: String::new(),
     };
     assert!(Transmissao::iniciar(config).is_err());
+}
+
+/// Quadro-chave de mentira em HEVC (VPS, SPS, PPS e IDR, com cabeçalho NAL de 2 bytes).
+fn quadro_hevc(tamanho: usize) -> Quadro {
+    let mut dados = Vec::new();
+    for tipo in [32u8, 33, 34, 19] {
+        dados.extend_from_slice(&[0, 0, 0, 1, tipo << 1, 1, 0x0C]);
+    }
+    dados.extend((0..tamanho).map(|i| (i % 250 + 1) as u8));
+    Quadro {
+        codec: CodecDeVideo::H265,
+        dados: dados.into(),
+        tempo_100ns: 0,
+        chave: true,
+    }
+}
+
+/// Quadro-chave de mentira em AV1: cabeçalho de sequência e um quadro, OBUs com tamanho.
+fn quadro_av1(tamanho: usize) -> Quadro {
+    let mut dados = vec![0x0A, 3, 0, 0, 0];
+    dados.push(0x32);
+    // Tamanho em LEB128.
+    let mut resto = tamanho;
+    loop {
+        let byte = (resto & 0x7F) as u8;
+        resto >>= 7;
+        if resto == 0 {
+            dados.push(byte);
+            break;
+        }
+        dados.push(byte | 0x80);
+    }
+    dados.extend((0..tamanho).map(|i| (i % 250 + 1) as u8));
+    Quadro {
+        codec: CodecDeVideo::Av1,
+        dados: dados.into(),
+        tempo_100ns: 0,
+        chave: true,
+    }
+}
+
+#[test]
+fn cada_pessoa_recebe_o_melhor_codec_que_os_dois_tem() {
+    use CodecDeVideo::*;
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let mut config_ana = config(&servidor, "Ana");
+    config_ana.codecs = vec![H264, H265, Av1];
+    let transmissao = Transmissao::iniciar(config_ana).unwrap();
+
+    // Bia decodifica HEVC, Caio só H.264, Dani AV1.
+    let pessoas = [
+        ("Bia", vec![H265, H264]),
+        ("Caio", vec![H264]),
+        ("Dani", vec![Av1, H264]),
+    ];
+    let mut recepcoes = Vec::new();
+    let mut recebidos = Vec::new();
+    for (nome, codecs) in pessoas {
+        let mut c = config(&servidor, nome);
+        c.codecs = codecs;
+        let chegou: Arc<Mutex<Vec<(CodecDeVideo, usize)>>> = Arc::default();
+        let r = Arc::clone(&chegou);
+        let recepcao = Recepcao::conectar(
+            &transmissao.convite(),
+            c,
+            Box::new(move |q| r.lock().unwrap().push((q.codec, q.dados.len()))),
+        )
+        .unwrap();
+        assert!(esperar(Duration::from_secs(10), || transmissao
+            .pedidos()
+            .iter()
+            .any(|p| p.pessoa.nome == nome)));
+        let id = transmissao
+            .pedidos()
+            .iter()
+            .find(|p| p.pessoa.nome == nome)
+            .unwrap()
+            .id;
+        transmissao.aceitar(id);
+        assert!(
+            esperar(Duration::from_secs(15), || recepcao.estado().fase
+                == FaseRecepcao::Conectada),
+            "{nome} não conectou"
+        );
+        recepcoes.push(recepcao);
+        recebidos.push(chegou);
+    }
+    assert!(esperar(Duration::from_secs(5), || transmissao
+        .espectadores()
+        .iter()
+        .filter(|e| e.conectado)
+        .count()
+        == 3));
+    assert_eq!(transmissao.codecs_em_uso(), vec![Av1, H265, H264]);
+    for espectador in transmissao.espectadores() {
+        let esperado = match espectador.pessoa.nome.as_str() {
+            "Bia" => H265,
+            "Caio" => H264,
+            _ => Av1,
+        };
+        assert_eq!(
+            espectador.codec,
+            Some(esperado),
+            "{}",
+            espectador.pessoa.nome
+        );
+    }
+
+    // Cada quadro só vai para quem negociou o codec dele.
+    let emissor = transmissao.emissor();
+    let h264 = quadro_falso(1, true, 50_000);
+    let hevc = quadro_hevc(40_000);
+    let av1 = quadro_av1(30_000);
+    for _ in 0..3 {
+        emissor.enviar(&h264);
+        emissor.enviar(&hevc);
+        emissor.enviar(&av1);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        esperar(Duration::from_secs(5), || recebidos.iter().all(|r| r
+            .lock()
+            .unwrap()
+            .len()
+            >= 3)),
+        "faltou quadro"
+    );
+    let codecs_recebidos: Vec<Vec<CodecDeVideo>> = recebidos
+        .iter()
+        .map(|r| r.lock().unwrap().iter().map(|(c, _)| *c).collect())
+        .collect();
+    assert!(codecs_recebidos[0].iter().all(|&c| c == H265));
+    assert!(codecs_recebidos[1].iter().all(|&c| c == H264));
+    assert!(codecs_recebidos[2].iter().all(|&c| c == Av1));
+    // H.264 e HEVC chegam inteiros; o AV1 chega com o mesmo conteúdo de imagem.
+    assert_eq!(recebidos[0].lock().unwrap()[0].1, hevc.dados.len());
+    assert_eq!(recebidos[1].lock().unwrap()[0].1, h264.dados.len());
+    assert!(recebidos[2].lock().unwrap()[0].1 >= 30_000);
+    assert_eq!(recepcoes[0].estado().codec, Some(H265));
 }

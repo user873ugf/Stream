@@ -1,9 +1,11 @@
-//! Decodificação de vídeo do Stream: transforma os quadros H.264 recebidos em imagens.
+//! Decodificação de vídeo do Stream: transforma os quadros recebidos (H.264, HEVC ou AV1) em
+//! imagens.
 //!
 //! [`Decodificador`] tem uma thread própria. Quem recebe o vídeo chama [`Decodificador::enviar`]
-//! com cada quadro (Annex B), na ordem em que chegou; a interface pega a imagem mais nova com
-//! [`Decodificador::ultimo_quadro`]. No Windows o decodificador H.264 do Media Foundation usa a
-//! placa de vídeo (DXVA) quando ela oferece; senão decodifica no processador.
+//! com o codec e cada quadro, na ordem em que chegou; a interface pega a imagem mais nova com
+//! [`Decodificador::ultimo_quadro`]. No Windows os decodificadores do Media Foundation usam a
+//! placa de vídeo (DXVA) quando ela oferece; senão decodificam no processador.
+//! [`codecs_suportados`] diz quais codecs este PC decodifica (vai na negociação da conexão).
 //!
 //! A imagem decodificada (NV12) vira RGBA na CPU, pronta para virar textura na tela.
 
@@ -14,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+
+pub use stream_core::CodecDeVideo;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -39,6 +43,8 @@ pub struct QuadroDecodificado {
 /// Situação do decodificador, para mostrar na tela.
 #[derive(Debug, Clone, Default)]
 pub struct Estado {
+    /// Codec do vídeo que está chegando.
+    pub codec: Option<CodecDeVideo>,
     /// Nome do decodificador, ex.: "Microsoft H.264 (na placa de vídeo)".
     pub decodificador: Option<String>,
     /// Decodificando na placa de vídeo (DXVA).
@@ -55,7 +61,7 @@ pub struct Estado {
 
 /// Decodificador com thread própria. Para ao ser descartado.
 pub struct Decodificador {
-    fila: Option<Sender<Arc<[u8]>>>,
+    fila: Option<Sender<(CodecDeVideo, Arc<[u8]>)>>,
     compartilhado: Arc<Compartilhado>,
     thread: Option<JoinHandle<()>>,
 }
@@ -97,10 +103,11 @@ impl Decodificador {
         }
     }
 
-    /// Entrega um quadro H.264 (Annex B) para decodificar. Não bloqueia.
-    pub fn enviar(&self, dados: Arc<[u8]>) {
+    /// Entrega um quadro para decodificar (H.264 e HEVC em Annex B, AV1 em OBUs). Se o codec
+    /// mudar, o decodificador é trocado. Não bloqueia.
+    pub fn enviar(&self, codec: CodecDeVideo, dados: Arc<[u8]>) {
         if let Some(fila) = &self.fila
-            && fila.send(dados).is_ok()
+            && fila.send((codec, dados)).is_ok()
         {
             self.compartilhado.pendentes.fetch_add(1, Ordering::Relaxed);
         }
@@ -133,28 +140,55 @@ impl Drop for Decodificador {
     }
 }
 
-fn laco(recebe: Receiver<Arc<[u8]>>, c: &Compartilhado, ao_decodificar: &(dyn Fn() + Sync)) {
-    let mut motor = match sistema::Motor::abrir() {
-        Ok(m) => m,
-        Err(e) => {
-            travar(&c.estado).erro = Some(e);
-            return;
-        }
-    };
-    {
-        let mut estado = travar(&c.estado);
-        estado.decodificador = Some(motor.nome());
-        estado.na_placa = motor.na_placa();
-    }
+/// Codecs que este PC sabe decodificar, do melhor para o pior. A primeira chamada consulta o
+/// sistema (pode demorar um pouco); as outras devolvem a mesma lista.
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    static CODECS: std::sync::OnceLock<Vec<CodecDeVideo>> = std::sync::OnceLock::new();
+    CODECS
+        .get_or_init(|| CodecDeVideo::ordenar(&sistema::codecs_suportados()))
+        .clone()
+}
+
+fn laco(
+    recebe: Receiver<(CodecDeVideo, Arc<[u8]>)>,
+    c: &Compartilhado,
+    ao_decodificar: &(dyn Fn() + Sync),
+) {
+    let mut motor: Option<(CodecDeVideo, sistema::Motor)> = None;
     // Só começa num quadro-chave: os outros dependem de imagens que não temos.
     let mut esperando_chave = true;
     let mut numero: i64 = 0;
-    while let Ok(dados) = recebe.recv() {
+    while let Ok((codec, dados)) = recebe.recv() {
         let pendentes = c
             .pendentes
             .fetch_sub(1, Ordering::Relaxed)
             .saturating_sub(1);
-        let chave = tem_quadro_chave(&dados);
+        if motor.as_ref().is_none_or(|(atual, _)| *atual != codec) {
+            // Primeiro quadro, ou quem transmite trocou de codec: abre o decodificador certo.
+            motor = None;
+            esperando_chave = true;
+            match sistema::Motor::abrir(codec) {
+                Ok(m) => {
+                    let mut estado = travar(&c.estado);
+                    estado.codec = Some(codec);
+                    estado.decodificador = Some(m.nome());
+                    estado.na_placa = m.na_placa();
+                    estado.erro = None;
+                    motor = Some((codec, m));
+                }
+                Err(e) => {
+                    let mut estado = travar(&c.estado);
+                    estado.codec = Some(codec);
+                    estado.falhas += 1;
+                    estado.erro = Some(e);
+                    continue;
+                }
+            }
+        }
+        let Some((_, motor)) = motor.as_mut() else {
+            continue;
+        };
+        let chave = tem_quadro_chave(codec, &dados);
         if pendentes > FILA_MAXIMA && !esperando_chave {
             // Atrasou demais: joga fora até o próximo quadro-chave para voltar ao vivo.
             esperando_chave = true;
@@ -190,12 +224,57 @@ fn laco(recebe: Receiver<Arc<[u8]>>, c: &Compartilhado, ao_decodificar: &(dyn Fn
     }
 }
 
-/// O trecho tem um quadro IDR (NAL tipo 5), decodificável sozinho?
-pub fn tem_quadro_chave(dados: &[u8]) -> bool {
+/// O trecho tem um quadro decodificável sozinho? H.264: NAL IDR (tipo 5). HEVC: NAL IRAP
+/// (tipos 16 a 21). AV1: traz o cabeçalho de sequência, que os encoders mandam junto de cada
+/// quadro-chave.
+pub fn tem_quadro_chave(codec: CodecDeVideo, dados: &[u8]) -> bool {
+    match codec {
+        CodecDeVideo::H264 => tem_nal(dados, |cabecalho| cabecalho & 0x1F == 5),
+        CodecDeVideo::H265 => tem_nal(dados, |cabecalho| {
+            (16..=21).contains(&((cabecalho >> 1) & 0x3F))
+        }),
+        CodecDeVideo::Av1 => tem_cabecalho_de_sequencia_av1(dados),
+    }
+}
+
+/// Percorre as OBUs (cada uma com o campo de tamanho) procurando um cabeçalho de sequência.
+fn tem_cabecalho_de_sequencia_av1(dados: &[u8]) -> bool {
+    let mut i = 0;
+    while i < dados.len() {
+        let cabecalho = dados[i];
+        let tipo = (cabecalho >> 3) & 0x0F;
+        if tipo == 1 {
+            return true;
+        }
+        let extensao = cabecalho & 0x04 != 0;
+        if cabecalho & 0x02 == 0 {
+            return false; // sem tamanho: a OBU vai até o fim
+        }
+        i += 1 + usize::from(extensao);
+        let mut tamanho: usize = 0;
+        let mut deslocamento = 0;
+        loop {
+            let Some(&byte) = dados.get(i) else {
+                return false;
+            };
+            i += 1;
+            tamanho |= usize::from(byte & 0x7F) << deslocamento;
+            deslocamento += 7;
+            if byte & 0x80 == 0 || deslocamento > 56 {
+                break;
+            }
+        }
+        i = i.saturating_add(tamanho);
+    }
+    false
+}
+
+/// Alguma unidade NAL (Annex B) cujo primeiro byte de cabeçalho satisfaz `teste`?
+fn tem_nal(dados: &[u8], teste: impl Fn(u8) -> bool) -> bool {
     let mut i = 0;
     while i + 3 < dados.len() {
         if dados[i] == 0 && dados[i + 1] == 0 && dados[i + 2] == 1 {
-            if dados[i + 3] & 0x1F == 5 {
+            if teste(dados[i + 3]) {
                 return true;
             }
             i += 3;
@@ -304,9 +383,23 @@ mod testes {
 
     #[test]
     fn acha_quadro_chave() {
-        assert!(tem_quadro_chave(&[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9]));
-        assert!(!tem_quadro_chave(&[0, 0, 0, 1, 0x41, 1, 2, 3]));
-        assert!(!tem_quadro_chave(&[0, 0, 1]));
+        use CodecDeVideo::*;
+        assert!(tem_quadro_chave(
+            H264,
+            &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 9]
+        ));
+        assert!(!tem_quadro_chave(H264, &[0, 0, 0, 1, 0x41, 1, 2, 3]));
+        assert!(!tem_quadro_chave(H264, &[0, 0, 1]));
+        // HEVC: VPS (32) + IDR_W_RADL (19) é chave; TRAIL_R (1) não.
+        assert!(tem_quadro_chave(
+            H265,
+            &[0, 0, 0, 1, 0x40, 1, 9, 0, 0, 1, 0x26, 1, 7]
+        ));
+        assert!(!tem_quadro_chave(H265, &[0, 0, 0, 1, 0x02, 1, 7]));
+        // AV1: delimitador temporal, cabeçalho de sequência, quadro.
+        assert!(tem_quadro_chave(Av1, &[0x12, 0, 0x0A, 2, 1, 2, 0x32, 1, 5]));
+        assert!(!tem_quadro_chave(Av1, &[0x12, 0, 0x32, 3, 1, 2, 3]));
+        assert!(!tem_quadro_chave(Av1, &[0x32, 0xFF]));
     }
 
     #[test]

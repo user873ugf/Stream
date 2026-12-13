@@ -18,7 +18,7 @@ use crate::encontro::{Canal, SituacaoEncontro};
 use crate::sessao::{
     self, Compartilhado, Entrada, EstadoSessao, Papel, Sessao, Sockets, TAMANHO_DA_FILA, travar,
 };
-use crate::{ConfigConexao, ErroRede, MAX_ESPECTADORES, Pessoa, Quadro, Som};
+use crate::{CodecDeVideo, ConfigConexao, ErroRede, MAX_ESPECTADORES, Pessoa, Quadro, Som};
 
 /// Quanto esperar a resposta de quem foi aceito.
 const PRAZO_DA_NEGOCIACAO: Duration = Duration::from_secs(60);
@@ -35,6 +35,8 @@ pub struct Espectador {
     /// A conexão direta e cifrada já abriu.
     pub conectado: bool,
     pub codigo_seguranca: Option<String>,
+    /// Codec de vídeo negociado com esta pessoa.
+    pub codec: Option<CodecDeVideo>,
     pub quadros: u64,
     pub bytes: u64,
 }
@@ -201,6 +203,7 @@ impl Transmissao {
                     pessoa: s.pessoa.clone(),
                     conectado: estado.conectada,
                     codigo_seguranca: estado.codigo_seguranca,
+                    codec: estado.codec,
                     quadros: estado.quadros,
                     bytes: estado.bytes,
                 }
@@ -216,6 +219,12 @@ impl Transmissao {
                 "quem transmite tirou você da transmissão".into(),
             ));
         }
+    }
+
+    /// Codecs que as sessões abertas negociaram, do melhor para o pior: o app mantém um encoder
+    /// para cada um. Vazio enquanto ninguém conectou.
+    pub fn codecs_em_uso(&self) -> Vec<CodecDeVideo> {
+        self.emissor().codecs_em_uso()
     }
 
     /// `true` uma vez depois que alguém pediu um quadro-chave (para repassar ao encoder).
@@ -238,12 +247,31 @@ impl Drop for Transmissao {
 }
 
 impl Emissor {
-    /// Entrega o quadro a cada sessão, sem esperar (chamado pela thread do encoder).
+    /// Entrega o quadro a cada sessão que usa o codec dele, sem esperar (chamado pela thread
+    /// do encoder).
     pub fn enviar(&self, quadro: &Quadro) {
         let sessoes = travar(&self.0.sessoes);
         for s in sessoes.iter() {
-            sessao::entregar(&s.fila, &s.perdeu_quadro, quadro.clone());
+            if travar(&s.estado).codec == Some(quadro.codec) {
+                sessao::entregar(&s.fila, &s.perdeu_quadro, quadro.clone());
+            }
         }
+    }
+
+    /// Ver [`Transmissao::codecs_em_uso`].
+    pub fn codecs_em_uso(&self) -> Vec<CodecDeVideo> {
+        let usados: Vec<CodecDeVideo> = travar(&self.0.sessoes)
+            .iter()
+            .filter_map(|s| {
+                let estado = travar(&s.estado);
+                if estado.fim.is_none() {
+                    estado.codec
+                } else {
+                    None
+                }
+            })
+            .collect();
+        CodecDeVideo::ordenar(&usados)
     }
 
     /// Entrega um pacote de som a cada sessão, sem esperar (chamado pela thread do som).
@@ -486,7 +514,7 @@ impl Anfitriao {
 
     /// Abre os sockets (com STUN), monta a oferta e a cifra só para a pessoa aceita.
     fn preparar_oferta(&self, p: &Pendente) -> Result<Negociacao, ErroRede> {
-        let mut rtc = sessao::nova_rtc();
+        let mut rtc = sessao::nova_rtc(&self.config.codecs());
         let (fila, recebe) = mpsc::sync_channel(TAMANHO_DA_FILA);
         let sockets = Sockets::abrir(&mut rtc, &fila, self.config.usar_stun)?;
         let mut mudanca = rtc.sdp_api();

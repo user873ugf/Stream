@@ -20,7 +20,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::recepcao::{QuadroRecebido, SomRecebido};
-use crate::{ErroRede, Quadro, Som, codigo_de_seguranca, ips_locais, stun};
+use crate::{CodecDeVideo, ErroRede, Quadro, Som, codigo_de_seguranca, ips_locais, stun};
 
 /// Tamanho da fila de cada sessão (pacotes UDP e quadros).
 pub const TAMANHO_DA_FILA: usize = 1024;
@@ -62,6 +62,8 @@ pub struct EstadoSessao {
     pub conectada: bool,
     /// Código de segurança dos dois certificados DTLS.
     pub codigo_seguranca: Option<String>,
+    /// Codec de vídeo negociado (o melhor que os dois lados têm em comum).
+    pub codec: Option<CodecDeVideo>,
     pub quadros: u64,
     pub bytes: u64,
     /// Por que a sessão terminou (`None` enquanto está ativa).
@@ -88,12 +90,31 @@ pub enum Papel {
     },
 }
 
-/// Configuração comum aos dois lados.
-pub fn nova_rtc() -> Rtc {
+/// Codec do str0m para cada codec nosso, e o contrário.
+pub fn codec_rtp(codec: CodecDeVideo) -> Codec {
+    match codec {
+        CodecDeVideo::Av1 => Codec::Av1,
+        CodecDeVideo::H265 => Codec::H265,
+        CodecDeVideo::H264 => Codec::H264,
+    }
+}
+
+pub fn codec_de_video(codec: Codec) -> Option<CodecDeVideo> {
+    CodecDeVideo::PREFERENCIA
+        .into_iter()
+        .find(|&c| codec_rtp(c) == codec)
+}
+
+/// Configuração comum aos dois lados. `codecs` são os codecs de vídeo que esta ponta aceita:
+/// a oferta de quem transmite lista os dele e a resposta de quem assiste fica só com os que os
+/// dois têm.
+pub fn nova_rtc(codecs: &[CodecDeVideo]) -> Rtc {
     RtcConfig::new()
         .set_crypto_provider(Arc::new(str0m::crypto::from_feature_flags()))
         .clear_codecs()
-        .enable_h264(true)
+        .enable_av1(codecs.contains(&CodecDeVideo::Av1))
+        .enable_h265(codecs.contains(&CodecDeVideo::H265))
+        .enable_h264(codecs.contains(&CodecDeVideo::H264))
         // Som em Opus, sem redundância (RED): um pacote perdido vira 20 ms de silêncio.
         .enable_opus(true, false)
         // Guarda pacotes suficientes para um quadro-chave grande e os reenvios (NACK).
@@ -235,8 +256,8 @@ pub struct Sessao {
     papel: Papel,
     estado: Compartilhado,
     inicio: Instant,
-    /// Vídeo enviado (quem transmite): mídia e tipo de pacote negociados.
-    envio: Option<(Mid, Pt)>,
+    /// Vídeo enviado (quem transmite): mídia, tipo de pacote e codec negociados.
+    envio: Option<(Mid, Pt, CodecDeVideo)>,
     /// Mídia de vídeo criada na oferta de quem transmite.
     mid_envio: Option<Mid>,
     /// Só envia a partir do próximo quadro-chave (quem acabou de entrar não decodifica o resto).
@@ -288,10 +309,21 @@ impl Sessao {
         })
     }
 
-    /// Mídia e tipo de pacote H.264 negociados para enviar.
+    /// Mídia, tipo de pacote e codec de vídeo para enviar: o melhor que a negociação deixou.
     fn resolver_envio(&mut self, mid: Mid) {
-        if let Some(pt) = self.tipo_de_pacote(mid, Codec::H264) {
-            self.envio = Some((mid, pt));
+        let Some(negociados) = self.rtc.writer(mid).map(|w| {
+            w.payload_params()
+                .filter_map(|p| Some((codec_de_video(p.spec().codec)?, p.pt())))
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        let melhor = CodecDeVideo::PREFERENCIA
+            .into_iter()
+            .find_map(|c| negociados.iter().find(|(n, _)| *n == c).copied());
+        if let Some((codec, pt)) = melhor {
+            self.envio = Some((mid, pt, codec));
+            travar(&self.estado).codec = Some(codec);
         }
     }
 
@@ -396,6 +428,11 @@ impl Sessao {
     fn evento(&mut self, evento: Event) -> Result<(), String> {
         match evento {
             Event::Connected => {
+                if self.envio.is_none()
+                    && let Some(mid) = self.mid_envio
+                {
+                    self.resolver_envio(mid);
+                }
                 let api = self.rtc.direct_api();
                 let local = api.local_dtls_fingerprint().bytes.clone();
                 let remota = api.remote_dtls_fingerprint().map(|f| f.bytes.clone());
@@ -437,8 +474,12 @@ impl Sessao {
             }
             Event::MediaData(dados) => {
                 self.recebimento.get_or_insert(dados.mid);
+                let Some(codec) = codec_de_video(dados.params.spec().codec) else {
+                    return Ok(());
+                };
                 {
                     let mut estado = travar(&self.estado);
+                    estado.codec = Some(codec);
                     estado.quadros += 1;
                     estado.bytes += dados.data.len() as u64;
                 }
@@ -448,6 +489,7 @@ impl Sessao {
                 }
                 if let Papel::Assiste { ao_receber, .. } = &mut self.papel {
                     ao_receber(QuadroRecebido {
+                        codec,
                         dados: dados.data,
                         contiguo: dados.contiguous,
                         tempo_100ns: em_100ns(dados.time),
@@ -475,10 +517,10 @@ impl Sessao {
         else {
             return;
         };
-        let Some((mid, pt)) = self.envio else {
+        let Some((mid, pt, codec)) = self.envio else {
             return;
         };
-        if !travar(&self.estado).conectada {
+        if quadro.codec != codec || !travar(&self.estado).conectada {
             return;
         }
         if perdeu_quadro.swap(false, Ordering::Relaxed) {

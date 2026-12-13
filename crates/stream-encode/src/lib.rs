@@ -1,12 +1,14 @@
-//! Codificação de vídeo do Stream: H.264 feito pela placa de vídeo.
+//! Codificação de vídeo do Stream: H.264, HEVC ou AV1 feito pela placa de vídeo.
 //!
 //! [`codificador`] devolve um [`ConsumidorGpu`] para ligar na captura: cada quadro chega como
 //! textura na GPU, é convertido para NV12 e redimensionado na própria GPU e vai para o encoder
-//! de hardware da placa (NVENC na NVIDIA, AMF na AMD, Quick Sync na Intel). Os pacotes H.264
-//! saem no [`Destino`]; o [`Painel`] mostra o estado. [`GravadorMp4`] salva os pacotes num
+//! de hardware da placa (NVENC na NVIDIA, AMF na AMD, Quick Sync na Intel). Os pacotes saem no
+//! [`Destino`]; o [`Painel`] mostra o estado. [`GravadorMp4`] salva os pacotes H.264 num
 //! arquivo .mp4, para conferir a imagem codificada.
 //!
-//! Nesta fase só o Windows tem implementação (Media Foundation).
+//! Cada pessoa assistindo pode precisar de um codec diferente (o melhor que o PC dela
+//! decodifica). [`codificadores`] liga vários encoders na mesma captura, um por codec pedido em
+//! [`Grupo::definir_codecs`]. [`codecs_suportados`] diz quais codecs este PC codifica.
 
 // `unsafe` só é liberado dentro do módulo do sistema (ver Cargo.toml).
 #![deny(unsafe_code)]
@@ -16,6 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use stream_capture::ConsumidorGpu;
+use stream_capture::QuadroGpu;
+pub use stream_core::CodecDeVideo;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -74,6 +78,7 @@ impl Resolucao {
 /// Configuração do encoder.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
+    pub codec: CodecDeVideo,
     pub resolucao: Resolucao,
     pub quadros_por_segundo: u32,
 }
@@ -81,15 +86,18 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            codec: CodecDeVideo::H264,
             resolucao: Resolucao::P1080,
             quadros_por_segundo: 60,
         }
     }
 }
 
-/// Um pedaço do vídeo codificado: um quadro H.264 em formato Annex B (com códigos de início).
+/// Um pedaço do vídeo codificado: um quadro inteiro. H.264 e HEVC em Annex B (com códigos de
+/// início); AV1 em OBUs com tamanho ("low overhead bitstream format").
 #[derive(Clone)]
 pub struct Pacote {
+    pub codec: CodecDeVideo,
     pub dados: Vec<u8>,
     /// Momento do quadro, em unidades de 100 ns.
     pub tempo_100ns: i64,
@@ -100,6 +108,7 @@ pub struct Pacote {
 impl fmt::Debug for Pacote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pacote")
+            .field("codec", &self.codec)
             .field("bytes", &self.dados.len())
             .field("tempo_100ns", &self.tempo_100ns)
             .field("chave", &self.chave)
@@ -113,6 +122,8 @@ pub type Destino = Box<dyn FnMut(&Pacote) + Send>;
 /// Situação do encoder, para mostrar na tela.
 #[derive(Debug, Clone, Default)]
 pub struct Estado {
+    /// Codec que este encoder produz.
+    pub codec: Option<CodecDeVideo>,
     /// Nome do encoder da placa, ex.: "NVIDIA H.264 Encoder MFT".
     pub encoder: Option<String>,
     pub largura: u32,
@@ -156,7 +167,7 @@ impl Painel {
     }
 
     /// `true` uma vez depois de um pedido de quadro-chave.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[allow(dead_code)]
     fn quadro_chave_pedido(&self) -> bool {
         self.0.pedido_chave.swap(false, Ordering::Relaxed)
     }
@@ -170,8 +181,153 @@ impl Painel {
 /// qual placa de vídeo a captura usa); se a placa não tiver encoder, o erro aparece no painel.
 pub fn codificador(config: Config, destino: Destino) -> (Box<dyn ConsumidorGpu>, Painel) {
     let painel = Painel::default();
+    painel.alterar(|e| e.codec = Some(config.codec));
     let consumidor = sistema::Codificador::novo(config, destino, painel.clone());
     (Box::new(consumidor), painel)
+}
+
+/// Codecs que este PC sabe codificar, do melhor para o pior. A primeira chamada consulta o
+/// sistema (pode demorar um pouco); as outras devolvem a mesma lista.
+pub fn codecs_suportados() -> Vec<CodecDeVideo> {
+    static CODECS: std::sync::OnceLock<Vec<CodecDeVideo>> = std::sync::OnceLock::new();
+    CODECS
+        .get_or_init(|| CodecDeVideo::ordenar(&sistema::codecs_suportados()))
+        .clone()
+}
+
+/// Recebe os pacotes de todos os encoders de um [`Grupo`] (em threads de encoder diferentes).
+pub type DestinoCompartilhado = Arc<dyn Fn(&Pacote) + Send + Sync>;
+
+/// Vários encoders ligados na mesma captura, um por codec. Feito para quem transmite para
+/// várias pessoas: quem tem um PC que só decodifica H.264 recebe H.264, quem decodifica HEVC
+/// recebe HEVC, cada um do seu encoder. Clonável; a captura fica com o outro lado.
+#[derive(Clone, Default)]
+pub struct Grupo(Arc<Mutex<Pedidos>>);
+
+#[derive(Default)]
+struct Pedidos {
+    /// Codecs que devem ter encoder.
+    codecs: Vec<CodecDeVideo>,
+    /// Painel de cada encoder aberto (ou prestes a abrir).
+    paineis: Vec<(CodecDeVideo, Painel)>,
+}
+
+impl Grupo {
+    /// Quais codecs devem ter encoder. Os novos abrem no próximo quadro (começando num
+    /// quadro-chave); os que saíram da lista fecham.
+    pub fn definir_codecs(&self, codecs: &[CodecDeVideo]) {
+        let codecs = CodecDeVideo::ordenar(codecs);
+        let mut pedidos = travar(&self.0);
+        if pedidos.codecs != codecs {
+            pedidos.paineis.retain(|(c, _)| codecs.contains(c));
+            for &codec in &codecs {
+                if !pedidos.paineis.iter().any(|(c, _)| *c == codec) {
+                    let painel = Painel::default();
+                    painel.alterar(|e| e.codec = Some(codec));
+                    pedidos.paineis.push((codec, painel));
+                }
+            }
+            pedidos.codecs = codecs;
+        }
+    }
+
+    /// Os codecs pedidos agora, do melhor para o pior.
+    pub fn codecs(&self) -> Vec<CodecDeVideo> {
+        travar(&self.0).codecs.clone()
+    }
+
+    /// Painel de cada encoder, do melhor codec para o pior.
+    pub fn paineis(&self) -> Vec<(CodecDeVideo, Painel)> {
+        let pedidos = travar(&self.0);
+        pedidos
+            .codecs
+            .iter()
+            .filter_map(|c| pedidos.paineis.iter().find(|(p, _)| p == c).cloned())
+            .collect()
+    }
+
+    /// Pede um quadro-chave a todos os encoders.
+    pub fn pedir_quadro_chave(&self) {
+        for (_, painel) in &travar(&self.0).paineis {
+            painel.pedir_quadro_chave();
+        }
+    }
+}
+
+fn travar<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Cria o lado da captura de um [`Grupo`]. `config.codec` é ignorado: cada encoder usa o codec
+/// pedido. Começa com os codecs que já estiverem no grupo.
+pub fn codificadores(
+    config: Config,
+    grupo: Grupo,
+    destino: DestinoCompartilhado,
+) -> Box<dyn ConsumidorGpu> {
+    Box::new(Multiplos {
+        config,
+        grupo,
+        destino,
+        abertos: Vec::new(),
+    })
+}
+
+struct Multiplos {
+    config: Config,
+    grupo: Grupo,
+    destino: DestinoCompartilhado,
+    abertos: Vec<(CodecDeVideo, Painel, Box<dyn ConsumidorGpu>)>,
+}
+
+impl Multiplos {
+    /// Abre e fecha encoders para ficar igual ao pedido. Se o pedido estiver sendo mudado
+    /// agora mesmo, fica como está até o próximo quadro (a thread do quadro nunca espera).
+    fn sincronizar(&mut self) {
+        let Ok(pedidos) = self.grupo.0.try_lock() else {
+            return;
+        };
+        // Os que saíram fecham depois de soltar o pedido (fechar espera a thread do encoder).
+        let mut fechar = Vec::new();
+        let mut i = 0;
+        while i < self.abertos.len() {
+            let (codec, painel, _) = &self.abertos[i];
+            if pedidos
+                .paineis
+                .iter()
+                .any(|(c, p)| c == codec && Arc::ptr_eq(&p.0, &painel.0))
+            {
+                i += 1;
+            } else {
+                fechar.push(self.abertos.remove(i));
+            }
+        }
+        for (codec, painel) in &pedidos.paineis {
+            if self.abertos.iter().any(|(c, _, _)| c == codec) {
+                continue;
+            }
+            let config = Config {
+                codec: *codec,
+                ..self.config
+            };
+            let destino = Arc::clone(&self.destino);
+            let consumidor =
+                sistema::Codificador::novo(config, Box::new(move |p| destino(p)), painel.clone());
+            self.abertos
+                .push((*codec, painel.clone(), Box::new(consumidor)));
+        }
+        drop(pedidos);
+        drop(fechar);
+    }
+}
+
+impl ConsumidorGpu for Multiplos {
+    fn quadro(&mut self, quadro: &QuadroGpu<'_>) {
+        self.sincronizar();
+        for (_, _, encoder) in &mut self.abertos {
+            encoder.quadro(quadro);
+        }
+    }
 }
 
 /// Erro ao gravar o arquivo de teste.
@@ -204,7 +360,11 @@ impl GravadorMp4 {
         })
     }
 
+    /// Grava um pacote. Pacotes que não são H.264 são ignorados.
     pub fn escrever(&mut self, pacote: &Pacote) -> Result<(), ErroGravacao> {
+        if pacote.codec != CodecDeVideo::H264 {
+            return Ok(());
+        }
         self.interno.escrever(pacote)
     }
 
