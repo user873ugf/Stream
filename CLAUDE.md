@@ -48,7 +48,9 @@
   na saída padrão, reabre se cair) pede o som do momento em que cada trecho vai ser ouvido. `Sincronia`: atraso
   do som = max(pacotes de som mais lentos + 30 ms, média do atraso dos quadros de vídeo + 30 ms de decodificar e
   mostrar); a fila corrige desvios de leve (0,5 %) e salta acima de 100 ms. Só o som espera: a imagem nunca é
-  atrasada.
+  atrasada. O `PROPVARIANT` (e o `VARIANT`) do crate `windows` chama `PropVariantClear` no `Drop`: um que só
+  aponta para memória nossa (VT_BLOB da ativação) fica em `ManuallyDrop`, senão o app cai com 0xc0000374.
+  Exemplo sem interface: `cargo run -p stream-audio --example som`.
 - `stream-net` também leva o som: a oferta tem uma mídia de áudio (Opus, sem RED) além do vídeo;
   `Emissor::enviar_som(&Som)`, `Recepcao::conectar_com_som(..., ao_receber_som)`. Vídeo e som de cada sessão
   usam a mesma origem de tempo (primeiro quadro ou pacote menos 10 s) no RTP; quem assiste recebe

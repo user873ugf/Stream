@@ -137,6 +137,14 @@ O som de um aplicativo só precisa do Windows 10 versão 2004 ou mais novo; em v
 inteiro. No mesmo PC, o "PC inteiro" já deixa de fora o som do próprio Stream (senão quem assiste no mesmo PC
 ouviria eco); use fones se for testar o som do PC inteiro com uma versão antiga do Windows.
 
+Para testar só a captura de som, sem interface: com algo tocando, o exemplo abaixo lista os aplicativos com
+som, mostra 5 s do PC inteiro e 5 s de um aplicativo (o número de processo dado ou o primeiro que estiver
+tocando) e depois abre e fecha capturas seguidas, como na troca de fonte.
+
+```powershell
+cargo run -p stream-audio --example som
+```
+
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
 retângulo preto (é proposital). Janelas minimizadas não enviam imagem até serem abertas de novo.
 

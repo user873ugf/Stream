@@ -109,21 +109,26 @@ fn texto(e: ::windows::core::Error) -> String {
 }
 
 /// COM no modo multithread enquanto a thread usa o som.
-struct Com;
+struct Com {
+    /// O CoInitializeEx deu certo (S_OK ou S_FALSE) e precisa do CoUninitialize no fim.
+    iniciado: bool,
+}
 
 impl Com {
     fn iniciar() -> Self {
         // SAFETY: sem ponteiros; se a thread já tiver COM em outro modo, o erro é ignorado e o
         // WASAPI continua funcionando (ele não exige um modo específico).
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Com
+        let iniciado = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        Com { iniciado }
     }
 }
 
 impl Drop for Com {
     fn drop(&mut self) {
-        // SAFETY: par do CoInitializeEx acima, na mesma thread.
-        unsafe { CoUninitialize() };
+        if self.iniciado {
+            // SAFETY: par do CoInitializeEx que deu certo acima, na mesma thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -283,7 +288,9 @@ fn ativar_loopback_de_processo(
     pid: u32,
     modo: PROCESS_LOOPBACK_MODE,
 ) -> Result<IAudioClient, String> {
-    let parametros = AUDIOCLIENT_ACTIVATION_PARAMS {
+    // Numa caixa: se o Windows não responder no prazo, ele ainda pode ler os parâmetros depois,
+    // e aí a caixa é abandonada em vez de solta.
+    let parametros = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -291,10 +298,12 @@ fn ativar_loopback_de_processo(
                 ProcessLoopbackMode: modo,
             },
         },
-    };
-    // O PROPVARIANT só aponta para `parametros` (que vive até o fim da função); não é dono de
-    // nada, então não precisa de PropVariantClear.
-    let propriedade = PROPVARIANT {
+    });
+    // O PROPVARIANT só aponta para `parametros`; não é dono de nada. O `Drop` do PROPVARIANT do
+    // crate `windows` chama PropVariantClear, que num VT_BLOB libera `pBlobData` com
+    // CoTaskMemFree: com um ponteiro que não veio do CoTaskMemAlloc, isso corrompe a memória e o
+    // app fecha (0xc0000374). Por isso ele nunca é solto (ManuallyDrop).
+    let propriedade = std::mem::ManuallyDrop::new(PROPVARIANT {
         Anonymous: PROPVARIANT_0 {
             Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                 vt: VT_BLOB,
@@ -304,24 +313,25 @@ fn ativar_loopback_de_processo(
                 Anonymous: PROPVARIANT_0_0_0 {
                     blob: BLOB {
                         cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                        pBlobData: &parametros as *const _ as *mut u8,
+                        pBlobData: &*parametros as *const _ as *mut u8,
                     },
                 },
             }),
         },
-    };
+    });
     let pronto = Arc::new((Mutex::new(false), Condvar::new()));
     let aviso: IActivateAudioInterfaceCompletionHandler = AoAtivar {
         pronto: Arc::clone(&pronto),
     }
     .into();
-    // SAFETY: `propriedade` e `parametros` vivem até a resposta chegar (esperada logo abaixo);
-    // o aviso é um objeto COM nosso, mantido vivo pela própria operação.
+    // SAFETY: `propriedade` e `parametros` vivem até a resposta chegar (esperada logo abaixo; sem
+    // resposta, `parametros` é abandonado); o aviso é um objeto COM nosso, mantido vivo pela
+    // própria operação.
     let operacao = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&propriedade),
+            Some(&*propriedade),
             &aviso,
         )
     }
@@ -333,6 +343,7 @@ fn ativar_loopback_de_processo(
         while !*feito {
             let resta = prazo.saturating_duration_since(Instant::now());
             if resta.is_zero() {
+                Box::leak(parametros);
                 return Err("o Windows não respondeu ao pedido de som".into());
             }
             feito = sinal
