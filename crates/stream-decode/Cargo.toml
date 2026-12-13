@@ -22,6 +22,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
 ] }
 
+# Linux: os decodificadores do GStreamer (VA-API, NVDEC, FFmpeg, dav1d).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+
 # Como o stream-encode: Media Foundation e Direct3D 11 só existem por FFI. `unsafe` negado no
 # crate e liberado só no módulo do Windows, com SAFETY em cada bloco.
 [lints.rust]

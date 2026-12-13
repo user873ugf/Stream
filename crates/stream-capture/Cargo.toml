@@ -31,6 +31,17 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Linux: GStreamer faz a captura (ximagesrc no X11, pipewiresrc no Wayland). A lista de monitores
+# e janelas do X11 vem do x11rb; no Wayland quem escolhe é o próprio sistema, pelo portal de
+# captura de tela (ashpd, D-Bus em Rust puro).
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+x11rb = { version = "0.14", features = ["randr", "res"] }
+ashpd = { version = "0.14", default-features = false, features = ["screencast", "async-io"] }
+pollster = "1"
+
 # Este é o único crate que pode usar `unsafe`: as APIs de captura do sistema (Windows Graphics
 # Capture, Direct3D 11, Win32) só existem por FFI. Por isso ele não herda `unsafe_code = "forbid"`
 # do workspace; o lib.rs nega `unsafe` e só o módulo de cada sistema o libera.

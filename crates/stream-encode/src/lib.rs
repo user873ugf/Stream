@@ -27,9 +27,14 @@ mod win;
 #[cfg(windows)]
 use win as sistema;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as sistema;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod outros;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use outros as sistema;
 
 /// Resolução máxima do vídeo enviado. A imagem é reduzida para caber, mantendo a proporção.

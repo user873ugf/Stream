@@ -25,9 +25,14 @@ mod win;
 #[cfg(windows)]
 use win as sistema;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as sistema;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod outros;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use outros as sistema;
 
 /// Se a fila passar disso, o decodificador está atrasado: pula até o próximo quadro-chave.

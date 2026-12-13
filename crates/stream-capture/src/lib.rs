@@ -3,7 +3,8 @@
 //! A interface é a mesma em todos os sistemas: [`listar_fontes`] diz o que pode ser
 //! capturado (monitores e janelas), [`Captura::iniciar`] começa a capturar uma fonte e
 //! [`Captura::ultimo_quadro`] entrega o quadro mais recente. Cada sistema tem um módulo
-//! próprio por trás; nesta fase só o Windows (Windows Graphics Capture) está pronto.
+//! próprio por trás: Windows Graphics Capture no Windows, GStreamer (X11 ou portal do Wayland)
+//! no Linux e ScreenCaptureKit no macOS.
 //!
 //! Cada quadro segue por dois caminhos: um [`ConsumidorGpu`] (o encoder) recebe a textura
 //! ainda na memória da GPU, e a prévia local recebe uma cópia reduzida na memória da CPU.
@@ -22,11 +23,18 @@ use win as sistema;
 #[cfg(windows)]
 pub use win::QuadroGpu;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux as sistema;
+#[cfg(target_os = "linux")]
+pub use linux::QuadroGpu;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod outros;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 use outros as sistema;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub use outros::QuadroGpu;
 
 /// Identifica uma fonte de captura. Os números são os identificadores do sistema
@@ -324,6 +332,15 @@ mod testes {
         let fontes = listar_fontes();
         if cfg!(windows) {
             assert!(fontes.is_ok(), "{fontes:?}");
+        } else if cfg!(target_os = "linux") {
+            // Sem tela (servidor de CI) não há o que capturar; com X11, lista os monitores.
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
+                assert_eq!(fontes, Err(ErroCaptura::NaoSuportado));
+            } else if let Ok(fontes) = fontes {
+                assert!(!fontes.is_empty());
+            }
         } else {
             assert_eq!(fontes, Err(ErroCaptura::NaoSuportado));
         }

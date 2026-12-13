@@ -23,6 +23,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Variant",
 ] }
 
+# Linux: os encoders do GStreamer (VA-API, NVENC, x264), com interface segura em Rust.
+[target.'cfg(target_os = "linux")'.dependencies]
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+
 # Como o stream-capture: as APIs do Windows (Media Foundation, vídeo do Direct3D 11) só existem
 # por FFI. `unsafe` negado no crate e liberado só no módulo do Windows, com SAFETY em cada bloco.
 [lints.rust]
