@@ -45,6 +45,8 @@ Abaixo da prévia fica a linha **Envio**: o encoder da sua placa de vídeo (por 
 MFT"), o tamanho do vídeo, os quadros por segundo e a taxa de bits. Com a tela parada a taxa cai, o que é
 normal. Em **Envio** dá para escolher 720p, 1080p, 1440p ou Original. O botão **Gravar 10 s de teste** salva o
 vídeo codificado em `Vídeos\Stream\teste-1.mp4` (depois `teste-2.mp4`...); **Abrir pasta** mostra o arquivo.
+Esse botão é só para testar: ele aparece apenas no `cargo run` (build de desenvolvimento) e some na versão de
+lançamento (`cargo build --release`). O app final não grava nada.
 
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
 retângulo preto (é proposital). Janelas minimizadas não enviam imagem até serem abertas de novo.

@@ -344,7 +344,10 @@ impl Transmitir {
             }
         });
 
-        ui.horizontal(|ui| {
+        // O clipe de teste é só ferramenta de desenvolvimento: o app final não grava nada.
+        // Some na versão de lançamento (`cargo build --release`).
+        if cfg!(debug_assertions) {
+            ui.horizontal(|ui| {
             let pronto = estado.erro.is_none() && estado.encoder.is_some();
             match &self.gravando {
                 Some(_) => {
@@ -380,6 +383,7 @@ impl Transmitir {
                 }
             }
         });
+        }
 
         if nova_resolucao != self.resolucao_envio {
             self.resolucao_envio = nova_resolucao;
