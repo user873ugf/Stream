@@ -1,0 +1,598 @@
+//! Captura no Windows 10/11 com Windows Graphics Capture (WGC).
+//!
+//! Monitores vêm de `EnumDisplayMonitors` e janelas de `EnumWindows`, com o mesmo filtro da
+//! troca de janelas (Alt+Tab): visíveis, com título, sem janelas de ferramenta ou ocultas pelo
+//! sistema, e sem as do próprio app. Cada captura roda numa thread própria (apartamento MTA);
+//! os quadros chegam numa thread do sistema, são copiados da GPU para uma textura de leitura,
+//! convertidos para RGBA reduzido e guardados para a interface buscar.
+//!
+//! Todo `unsafe` aqui é chamada de API do Windows; cada bloco diz por que é seguro.
+
+use std::ffi::c_void;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
+use ::windows::Foundation::TypedEventHandler;
+use ::windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use ::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use ::windows::Graphics::DirectX::DirectXPixelFormat;
+use ::windows::Graphics::SizeInt32;
+use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
+use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use ::windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use ::windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use ::windows::Win32::System::Com::CoIncrementMTAUsage;
+use ::windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use ::windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use ::windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
+};
+use ::windows::core::{BOOL, Interface, PWSTR};
+
+use crate::{
+    AoChegarQuadro, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+};
+
+impl From<::windows::core::Error> for ErroCaptura {
+    fn from(e: ::windows::core::Error) -> Self {
+        ErroCaptura::Sistema(format!("{} (0x{:08X})", e.message(), e.code().0))
+    }
+}
+
+/// Trava um mutex mesmo que outra thread tenha entrado em pânico com ele.
+fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn suportado() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
+pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
+    let mut fontes = listar_monitores();
+    fontes.extend(listar_janelas()?);
+    Ok(fontes)
+}
+
+pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
+    // SAFETY: só passa um HWND; se não for uma janela válida do processo, a API devolve erro.
+    unsafe { SetWindowDisplayAffinity(HWND(janela as *mut c_void), WDA_EXCLUDEFROMCAPTURE)? };
+    Ok(())
+}
+
+// ---------------------------------------------------------------- monitores
+
+unsafe extern "system" fn ao_achar_monitor(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    dados: LPARAM,
+) -> BOOL {
+    // SAFETY: `dados` é o endereço do Vec de `listar_monitores`, vivo durante a enumeração.
+    let lista = unsafe { &mut *(dados.0 as *mut Vec<HMONITOR>) };
+    lista.push(monitor);
+    true.into()
+}
+
+fn listar_monitores() -> Vec<Fonte> {
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: o callback só escreve no Vec, que vive até o fim da chamada.
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(ao_achar_monitor),
+            LPARAM(&mut handles as *mut _ as isize),
+        )
+    };
+
+    handles
+        .into_iter()
+        .enumerate()
+        .map(|(i, monitor)| {
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: `info` é um MONITORINFOEXW com cbSize certo, como a API pede.
+            let ok = unsafe {
+                GetMonitorInfoW(
+                    monitor,
+                    &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+                )
+            }
+            .as_bool();
+            let mut detalhe = String::new();
+            if ok {
+                let r = info.monitorInfo.rcMonitor;
+                detalhe = format!("{} × {}", r.right - r.left, r.bottom - r.top);
+                if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+                    detalhe.push_str(" · principal");
+                }
+            }
+            Fonte {
+                id: FonteId::Monitor(monitor.0 as isize),
+                nome: format!("Monitor {}", i + 1),
+                detalhe,
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- janelas
+
+unsafe extern "system" fn ao_achar_janela(janela: HWND, dados: LPARAM) -> BOOL {
+    // SAFETY: `dados` é o endereço do Vec de `listar_janelas`, vivo durante a enumeração.
+    let lista = unsafe { &mut *(dados.0 as *mut Vec<HWND>) };
+    lista.push(janela);
+    true.into()
+}
+
+fn listar_janelas() -> Result<Vec<Fonte>, ErroCaptura> {
+    let mut handles: Vec<HWND> = Vec::new();
+    // SAFETY: o callback só escreve no Vec, que vive até o fim da chamada.
+    unsafe {
+        EnumWindows(
+            Some(ao_achar_janela),
+            LPARAM(&mut handles as *mut _ as isize),
+        )?
+    };
+
+    // SAFETY: sem argumentos.
+    let meu_processo = unsafe { GetCurrentProcessId() };
+    Ok(handles
+        .into_iter()
+        .filter_map(|janela| descrever_janela(janela, meu_processo))
+        .collect())
+}
+
+/// `Some` se a janela deve aparecer na lista (mesmo critério do Alt+Tab).
+fn descrever_janela(janela: HWND, meu_processo: u32) -> Option<Fonte> {
+    // SAFETY: todas as chamadas abaixo só leem dados da janela; se ela sumir no meio,
+    // devolvem zero ou erro, que tratamos como "pular".
+    unsafe {
+        if !IsWindowVisible(janela).as_bool() {
+            return None;
+        }
+        if GetWindowLongW(janela, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
+            return None;
+        }
+        let mut oculta: u32 = 0;
+        if DwmGetWindowAttribute(
+            janela,
+            DWMWA_CLOAKED,
+            &mut oculta as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && oculta != 0
+        {
+            return None;
+        }
+        let mut processo: u32 = 0;
+        GetWindowThreadProcessId(janela, Some(&mut processo));
+        if processo == meu_processo {
+            return None;
+        }
+
+        let mut classe = [0u16; 64];
+        let n = GetClassNameW(janela, &mut classe);
+        if String::from_utf16_lossy(&classe[..n.max(0) as usize]) == "Progman" {
+            return None; // a área de trabalho
+        }
+
+        let tamanho = GetWindowTextLengthW(janela);
+        if tamanho <= 0 {
+            return None;
+        }
+        let mut texto = vec![0u16; tamanho as usize + 1];
+        let n = GetWindowTextW(janela, &mut texto);
+        let titulo = String::from_utf16_lossy(&texto[..n.max(0) as usize]);
+        if titulo.trim().is_empty() {
+            return None;
+        }
+
+        let mut detalhe = nome_do_programa(processo).unwrap_or_default();
+        if IsIconic(janela).as_bool() {
+            if !detalhe.is_empty() {
+                detalhe.push_str(" · ");
+            }
+            detalhe.push_str("minimizada");
+        }
+
+        Some(Fonte {
+            id: FonteId::Janela(janela.0 as isize),
+            nome: titulo,
+            detalhe,
+        })
+    }
+}
+
+/// Nome do executável de um processo, ex.: "chrome.exe".
+fn nome_do_programa(processo: u32) -> Option<String> {
+    // SAFETY: abre o processo só para consulta e fecha o handle logo depois.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processo).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut tamanho = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut tamanho,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return None;
+        }
+        let caminho = String::from_utf16_lossy(&buffer[..tamanho as usize]);
+        caminho
+            .rsplit(['\\', '/'])
+            .next()
+            .map(|nome| nome.to_string())
+    }
+}
+
+// ---------------------------------------------------------------- captura
+
+/// O que a thread do quadro e a interface dividem.
+#[derive(Default)]
+struct Compartilhado {
+    quadro: Mutex<Option<Quadro>>,
+    erro: Mutex<Option<ErroCaptura>>,
+}
+
+pub struct CapturaSistema {
+    compartilhado: Arc<Compartilhado>,
+    parar: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl CapturaSistema {
+    pub fn iniciar(
+        fonte: FonteId,
+        opcoes: Opcoes,
+        ao_chegar: AoChegarQuadro,
+    ) -> Result<Self, ErroCaptura> {
+        manter_mta();
+        let compartilhado = Arc::new(Compartilhado::default());
+        let (parar_tx, parar_rx) = mpsc::channel::<()>();
+        let (pronto_tx, pronto_rx) = mpsc::channel::<Result<(), ErroCaptura>>();
+
+        let comp = Arc::clone(&compartilhado);
+        let thread = thread::Builder::new()
+            .name("captura".into())
+            .spawn(move || {
+                // SAFETY: inicializa o WinRT nesta thread nova; o resultado "já iniciado" é aceito.
+                let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+                match Sessao::abrir(fonte, opcoes, ao_chegar, comp) {
+                    Ok(sessao) => {
+                        let _ = pronto_tx.send(Ok(()));
+                        // Espera o pedido de parar (ou o dono sumir).
+                        let _ = parar_rx.recv();
+                        sessao.fechar();
+                    }
+                    Err(e) => {
+                        let _ = pronto_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| ErroCaptura::Sistema(e.to_string()))?;
+
+        let resultado = pronto_rx
+            .recv()
+            .unwrap_or_else(|_| Err(ErroCaptura::Sistema("a thread de captura parou".into())));
+        match resultado {
+            Ok(()) => Ok(Self {
+                compartilhado,
+                parar: Some(parar_tx),
+                thread: Some(thread),
+            }),
+            Err(e) => {
+                let _ = thread.join();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn ultimo_quadro(&self) -> Option<Quadro> {
+        travar(&self.compartilhado.quadro).take()
+    }
+
+    pub fn erro(&self) -> Option<ErroCaptura> {
+        travar(&self.compartilhado.erro).clone()
+    }
+}
+
+impl Drop for CapturaSistema {
+    fn drop(&mut self) {
+        drop(self.parar.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Mantém o apartamento multithread (MTA) do COM vivo pelo resto do processo.
+///
+/// Os objetos da captura são liberados por threads do sistema depois que a thread de captura
+/// termina; se o MTA fosse desmontado junto com ela, essa liberação derrubaria o app.
+fn manter_mta() {
+    static UMA_VEZ: std::sync::Once = std::sync::Once::new();
+    UMA_VEZ.call_once(|| {
+        // SAFETY: sem argumentos; o cookie não é devolvido porque o MTA fica até o fim do processo.
+        let _ = unsafe { CoIncrementMTAUsage() };
+    });
+}
+
+/// Objetos WinRT de uma captura aberta.
+struct Sessao {
+    item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    sessao: GraphicsCaptureSession,
+    token_quadro: i64,
+    token_fechou: i64,
+}
+
+const FORMATO: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+const BUFFERS: i32 = 2;
+
+impl Sessao {
+    fn abrir(
+        fonte: FonteId,
+        opcoes: Opcoes,
+        ao_chegar: AoChegarQuadro,
+        comp: Arc<Compartilhado>,
+    ) -> Result<Self, ErroCaptura> {
+        if !suportado() {
+            return Err(ErroCaptura::NaoSuportado);
+        }
+        let item = criar_item(fonte)?;
+        let (device, contexto) = criar_d3d11()?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        // SAFETY: `dxgi` é um dispositivo DXGI válido criado acima.
+        let d3d: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+
+        let tamanho = item.Size()?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, FORMATO, BUFFERS, tamanho)?;
+        let sessao = pool.CreateCaptureSession(&item)?;
+        // Opcionais: falham em versões antigas do Windows, e tudo bem.
+        let _ = sessao.SetIsCursorCaptureEnabled(opcoes.mostrar_cursor);
+        let _ = sessao.SetIsBorderRequired(false);
+
+        let copiador = Mutex::new(Copiador {
+            device,
+            contexto,
+            d3d,
+            leitura: None,
+            tamanho,
+            numero: 0,
+        });
+        let comp_quadro = Arc::clone(&comp);
+        let avisar = Arc::clone(&ao_chegar);
+        let token_quadro = pool.FrameArrived(&TypedEventHandler::new(
+            move |pool: ::windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                if let Some(pool) = pool.as_ref() {
+                    match travar(&copiador).processar(pool, opcoes, &comp_quadro) {
+                        Ok(true) => avisar(),
+                        Ok(false) => {}
+                        Err(e) => {
+                            *travar(&comp_quadro.erro) = Some(e);
+                            avisar();
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ))?;
+
+        let token_fechou = item.Closed(&TypedEventHandler::new(move |_, _| {
+            *travar(&comp.erro) = Some(ErroCaptura::FonteIndisponivel);
+            ao_chegar();
+            Ok(())
+        }))?;
+
+        sessao.StartCapture()?;
+        Ok(Self {
+            item,
+            pool,
+            sessao,
+            token_quadro,
+            token_fechou,
+        })
+    }
+
+    fn fechar(self) {
+        let _ = self.pool.RemoveFrameArrived(self.token_quadro);
+        let _ = self.item.RemoveClosed(self.token_fechou);
+        let _ = self.sessao.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+fn criar_item(fonte: FonteId) -> Result<GraphicsCaptureItem, ErroCaptura> {
+    let interop = ::windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    match fonte {
+        FonteId::Monitor(m) => {
+            // SAFETY: um HMONITOR inválido só faz a API devolver erro.
+            unsafe { interop.CreateForMonitor(HMONITOR(m as *mut c_void)) }
+                .map_err(|_| ErroCaptura::FonteIndisponivel)
+        }
+        FonteId::Janela(j) => {
+            let janela = HWND(j as *mut c_void);
+            // SAFETY: IsWindow aceita qualquer valor; CreateForWindow devolve erro se a janela sumiu.
+            unsafe {
+                if !IsWindow(Some(janela)).as_bool() {
+                    return Err(ErroCaptura::FonteIndisponivel);
+                }
+                Ok(interop.CreateForWindow(janela)?)
+            }
+        }
+    }
+}
+
+fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
+    let mut device = None;
+    let mut contexto = None;
+    // SAFETY: ponteiros de saída apontam para Options locais.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut contexto),
+        )?;
+    }
+    match (device, contexto) {
+        (Some(d), Some(c)) => Ok((d, c)),
+        _ => Err(ErroCaptura::Sistema(
+            "o Direct3D 11 não criou o dispositivo".into(),
+        )),
+    }
+}
+
+/// Copia cada quadro da GPU para a CPU. Fica dentro de um Mutex no callback de quadro.
+struct Copiador {
+    device: ID3D11Device,
+    contexto: ID3D11DeviceContext,
+    d3d: IDirect3DDevice,
+    /// Textura de leitura (STAGING), recriada quando o tamanho muda.
+    leitura: Option<ID3D11Texture2D>,
+    tamanho: SizeInt32,
+    numero: u64,
+}
+
+// SAFETY: o dispositivo D3D11 é multithread (free-threaded) e as texturas e o IDirect3DDevice
+// são objetos COM sem afinidade de thread; o Copiador só é usado dentro de um Mutex, então
+// uma thread por vez mexe no contexto.
+unsafe impl Send for Copiador {}
+
+impl Copiador {
+    /// `Ok(true)` quando guardou um quadro novo para a interface.
+    fn processar(
+        &mut self,
+        pool: &Direct3D11CaptureFramePool,
+        opcoes: Opcoes,
+        comp: &Compartilhado,
+    ) -> Result<bool, ErroCaptura> {
+        // Sem quadro pendente (acontece) não é erro.
+        let Ok(quadro) = pool.TryGetNextFrame() else {
+            return Ok(false);
+        };
+        self.numero += 1;
+
+        let tamanho = quadro.ContentSize()?;
+        if tamanho != self.tamanho {
+            // A janela mudou de tamanho: recria os buffers para os próximos quadros.
+            self.tamanho = tamanho;
+            pool.Recreate(&self.d3d, FORMATO, BUFFERS, tamanho)?;
+        }
+
+        // A interface ainda não pegou o quadro anterior: pula a cópia (economiza CPU).
+        if travar(&comp.quadro).is_some() {
+            let _ = quadro.Close();
+            return Ok(false);
+        }
+
+        let acesso: IDirect3DDxgiInterfaceAccess = quadro.Surface()?.cast()?;
+        // SAFETY: a superfície do quadro é uma textura D3D11 do nosso dispositivo.
+        let textura: ID3D11Texture2D = unsafe { acesso.GetInterface()? };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `desc` é um destino válido.
+        unsafe { textura.GetDesc(&mut desc) };
+
+        let largura = (tamanho.Width.max(1) as u32).min(desc.Width);
+        let altura = (tamanho.Height.max(1) as u32).min(desc.Height);
+        let leitura = self.textura_de_leitura(&desc)?;
+
+        let mut mapa = D3D11_MAPPED_SUBRESOURCE::default();
+        let (destino_l, destino_a, passo) = tamanho_reduzido(largura, altura, opcoes.lado_maximo);
+        // SAFETY: as duas texturas têm o mesmo tamanho e formato; o mapa é lido só entre
+        // Map e Unmap, dentro do tamanho informado (RowPitch × altura).
+        let rgba = unsafe {
+            self.contexto.CopyResource(&leitura, &textura);
+            self.contexto
+                .Map(&leitura, 0, D3D11_MAP_READ, 0, Some(&mut mapa))?;
+            let bytes = std::slice::from_raw_parts(
+                mapa.pData as *const u8,
+                mapa.RowPitch as usize * desc.Height as usize,
+            );
+            let rgba = bgra_para_rgba(bytes, largura, altura, mapa.RowPitch as usize, passo);
+            self.contexto.Unmap(&leitura, 0);
+            rgba
+        };
+        let _ = quadro.Close();
+
+        *travar(&comp.quadro) = Some(Quadro {
+            largura: destino_l,
+            altura: destino_a,
+            rgba,
+            largura_original: largura,
+            altura_original: altura,
+            numero: self.numero,
+        });
+        Ok(true)
+    }
+
+    fn textura_de_leitura(
+        &mut self,
+        origem: &D3D11_TEXTURE2D_DESC,
+    ) -> Result<ID3D11Texture2D, ErroCaptura> {
+        if let Some(t) = &self.leitura {
+            let mut atual = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `atual` é um destino válido.
+            unsafe { t.GetDesc(&mut atual) };
+            if atual.Width == origem.Width && atual.Height == origem.Height {
+                return Ok(t.clone());
+            }
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: origem.Width,
+            Height: origem.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: origem.Format,
+            SampleDesc: origem.SampleDesc,
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut textura = None;
+        // SAFETY: descrição válida, sem dados iniciais, saída numa Option local.
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut textura))?
+        };
+        let textura = textura.ok_or_else(|| {
+            ErroCaptura::Sistema("o Direct3D 11 não criou a textura de leitura".into())
+        })?;
+        self.leitura = Some(textura.clone());
+        Ok(textura)
+    }
+}

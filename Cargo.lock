@@ -3016,6 +3016,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-capture"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "stream-core"
 version = "0.1.0"
 
