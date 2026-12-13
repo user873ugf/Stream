@@ -196,7 +196,7 @@ impl Fila {
             0
         };
         let mut com_som = 0;
-        for quadro in saida.chunks_exact_mut(CANAIS) {
+        for quadro in saida.as_chunks_mut::<CANAIS>().0 {
             while self.blocos.front().is_some_and(|b| b.fim() <= cursor) {
                 self.blocos.pop_front();
             }
