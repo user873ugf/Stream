@@ -128,3 +128,34 @@ jobs:
           path: instalador/*.dmg
           if-no-files-found: error
           retention-days: 30
+
+  instalador-windows:
+    name: Instalador do Windows (.exe)
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: stream-x86_64-pc-windows-msvc
+          path: binarios
+
+      - name: Montar o instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $versao = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc "/DVersao=$versao" "/DExecutavel=$PWD\binarios\stream.exe" "/DSaida=$PWD\instalador" empacotar\windows\stream.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Guardar o instalador
+        uses: actions/upload-artifact@v7
+        with:
+          name: Stream-Windows
+          path: instalador/*.exe
+          if-no-files-found: error
+          retention-days: 30

@@ -15,8 +15,9 @@ Roda em Windows 10/11, macOS 13+ (Apple Silicon e Intel) e Linux (Wayland ou X11
 | `crates/stream-net` | Rede: convite curto, sala de espera, identidade e conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE com STUN, DTLS-SRTP). |
 | `crates/stream-signal` | Servidor de encontro (opcional): junta quem transmite e quem assiste e repassa mensagens cifradas. Protocolo em `crates/stream-signal/PROTOCOLO.md`. |
 | `crates/stream-decode` | Decodificação de quem assiste (AV1, HEVC ou H.264), na placa de vídeo quando der: Media Foundation no Windows, GStreamer no Linux, VideoToolbox no macOS. |
-| `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel), e o instalador .dmg do Mac. |
+| `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel), e os instaladores do Windows (.exe) e do Mac (.dmg). |
 | `empacotar/macos` | Info.plist, instruções e o script que monta o `Stream.app` e o `.dmg`. |
+| `empacotar/windows` | Script do Inno Setup que monta o instalador `.exe` do Windows. |
 
 ## Preparar o Windows (uma vez)
 
@@ -165,6 +166,13 @@ cargo watch -x run
 Deixe esse terminal aberto. Sempre que um arquivo `.rs` ou `Cargo.toml` mudar, o `cargo watch` fecha o app,
 recompila e abre de novo. Se der erro de compilação, o erro aparece no terminal e o app volta assim que o
 código estiver certo. Para parar, `Ctrl+C` no terminal.
+
+## Instalador do Windows
+
+O CI também monta um instalador `.exe` (Inno Setup) a cada envio: na página do pull request, abra **Checks** →
+**CI** → **Summary** e baixe **Stream-Windows** em "Artifacts". Ele instala só para o seu usuário (sem pedir
+administrador) e cria o atalho no menu Iniciar. Como não tem assinatura digital, o Windows mostra "O Windows
+protegeu o computador": clique em **Mais informações** → **Executar assim mesmo**.
 
 ## Linux
 
