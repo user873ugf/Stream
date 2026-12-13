@@ -425,6 +425,19 @@ impl Transmitir {
                 ui.weak("Abrindo o encoder da placa de vídeo…");
             }
         });
+        // Fonte menor que a resolução escolhida: o vídeo não é aumentado.
+        let (largura, altura) = self.resolucao;
+        let (caixa_l, caixa_a) = self.resolucao_envio.caixa();
+        if self.resolucao_envio != Resolucao::Original
+            && largura > 0
+            && largura < caixa_l
+            && altura < caixa_a
+        {
+            ui.weak(format!(
+                "Sua tela tem {largura} × {altura}; o vídeo sai nesse tamanho (não dá para aumentar \
+                 além da tela)."
+            ));
+        }
 
         // O clipe de teste é só ferramenta de desenvolvimento: o app final não grava nada.
         // Some na versão de lançamento (`cargo build --release`).

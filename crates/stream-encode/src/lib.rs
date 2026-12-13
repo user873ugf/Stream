@@ -34,15 +34,18 @@ pub enum Resolucao {
     P720,
     P1080,
     P1440,
+    /// 4K: 3840 × 2160.
+    P2160,
     /// Do tamanho da fonte (até 4K).
     Original,
 }
 
 impl Resolucao {
-    pub const TODAS: [Resolucao; 4] = [
+    pub const TODAS: [Resolucao; 5] = [
         Resolucao::P720,
         Resolucao::P1080,
         Resolucao::P1440,
+        Resolucao::P2160,
         Resolucao::Original,
     ];
 
@@ -51,6 +54,7 @@ impl Resolucao {
             Resolucao::P720 => "720p",
             Resolucao::P1080 => "1080p",
             Resolucao::P1440 => "1440p",
+            Resolucao::P2160 => "4K (2160p)",
             Resolucao::Original => "Original",
         }
     }
@@ -61,6 +65,7 @@ impl Resolucao {
             Resolucao::P720 => (1280, 720),
             Resolucao::P1080 => (1920, 1080),
             Resolucao::P1440 => (2560, 1440),
+            Resolucao::P2160 => (3840, 2160),
             Resolucao::Original => (3840, 2160),
         }
     }
@@ -285,6 +290,17 @@ mod testes {
         // Menor que a caixa: fica do tamanho da fonte, arredondado para par.
         assert_eq!(tamanho_de_envio(801, 601, (1920, 1080)), (800, 600));
         assert_eq!(tamanho_de_envio(10, 10, (1920, 1080)), (64, 64));
+    }
+
+    #[test]
+    fn envio_em_4k_nunca_aumenta_a_fonte() {
+        let caixa = Resolucao::P2160.caixa();
+        assert_eq!(tamanho_de_envio(3840, 2160, caixa), (3840, 2160));
+        assert_eq!(tamanho_de_envio(2560, 1440, caixa), (2560, 1440));
+        // Ultrawide: limitado pela largura.
+        assert_eq!(tamanho_de_envio(5120, 1440, caixa), (3840, 1080));
+        // Uns 35 Mb/s a 60 quadros/s.
+        assert_eq!(bitrate_para(3840, 2160, 60), 34_836_480);
     }
 
     #[test]
