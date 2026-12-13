@@ -20,7 +20,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# A conversão dos quadros da prévia roda pixel a pixel: otimizada mesmo no `cargo run`.
+# A prévia mexe em cada pixel de cada quadro (conversão de cor, envio da textura): sem
+# otimização, o `cargo run` ficaria com poucos quadros por segundo. Otimiza as dependências e o
+# crate de captura mesmo no modo de desenvolvimento; o código do app continua rápido de compilar.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.dev.package.stream-capture]
 opt-level = 3
 
