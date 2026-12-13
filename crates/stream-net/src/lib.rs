@@ -23,7 +23,7 @@ mod sinalizacao;
 mod transmissao;
 
 pub use recepcao::{EstadoRecepcao, FaseRecepcao, QuadroRecebido, Recepcao};
-pub use transmissao::{Espectador, Transmissao};
+pub use transmissao::{Emissor, Espectador, Transmissao};
 
 /// Porta TCP padrão da transmissão (se estiver ocupada, usa uma das seguintes).
 pub const PORTA_PADRAO: u16 = 47800;

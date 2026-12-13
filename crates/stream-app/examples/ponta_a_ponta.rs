@@ -90,7 +90,7 @@ fn main() {
     );
     if let (Some(q), Some(arquivo)) = (ultimo, arquivo) {
         let mut ppm = format!("P6\n{} {}\n255\n", q.largura, q.altura).into_bytes();
-        for px in q.rgba.chunks_exact(4) {
+        for px in q.rgba.as_chunks::<4>().0 {
             ppm.extend_from_slice(&px[..3]);
         }
         std::fs::write(&arquivo, ppm).expect("salvar");

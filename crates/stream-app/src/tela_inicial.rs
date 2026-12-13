@@ -1,27 +1,21 @@
-//! Tela inicial: as duas ações do app, Transmitir e Entrar por link.
+//! Tela inicial: as duas ações do app, Transmitir e Assistir.
 //!
-//! Transmitir abre a escolha da fonte com a prévia ao vivo; Entrar por link ainda só
-//! mostra um aviso.
+//! Transmitir abre a escolha da fonte, a prévia ao vivo e a transmissão; Assistir conecta
+//! numa transmissão pelo código dela. (O convite por link chega na fase 4.)
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use stream_core::{VERSION, resumo_do_sistema};
 
+use crate::assistir::Assistir;
 use crate::transmitir::{self, Transmitir};
 
-/// O que a tela está mostrando abaixo dos botões.
-#[derive(Default)]
-enum Aviso {
-    #[default]
-    Nenhum,
-    Entrar,
-}
-
 pub struct TelaInicial {
-    aviso: Aviso,
     sistema: String,
     /// Aberta quando o usuário clica em Transmitir.
     transmitir: Option<Transmitir>,
+    /// Aberta quando o usuário clica em Assistir.
+    assistir: Option<Assistir>,
 }
 
 impl TelaInicial {
@@ -29,9 +23,9 @@ impl TelaInicial {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         esconder_janela_da_captura(cc);
         Self {
-            aviso: Aviso::Nenhum,
             sistema: resumo_do_sistema(),
             transmitir: None,
+            assistir: None,
         }
     }
 }
@@ -57,6 +51,13 @@ impl eframe::App for TelaInicial {
             }
             return;
         }
+        if let Some(tela) = &mut self.assistir {
+            match tela.ui(ui) {
+                transmitir::Acao::Nenhuma => {}
+                transmitir::Acao::Voltar => self.assistir = None,
+            }
+            return;
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
@@ -70,23 +71,15 @@ impl eframe::App for TelaInicial {
                     .add_sized(tamanho, egui::Button::new("Transmitir"))
                     .clicked()
                 {
-                    self.aviso = Aviso::Nenhum;
                     self.transmitir = Some(Transmitir::new());
                 }
                 ui.add_space(8.0);
                 if ui
-                    .add_sized(tamanho, egui::Button::new("Entrar por link"))
+                    .add_sized(tamanho, egui::Button::new("Assistir"))
+                    .on_hover_text("Conectar numa transmissão com o código dela.")
                     .clicked()
                 {
-                    self.aviso = Aviso::Entrar;
-                }
-
-                ui.add_space(20.0);
-                match self.aviso {
-                    Aviso::Nenhum => {}
-                    Aviso::Entrar => {
-                        ui.weak("Entrar por link chega nas próximas fases.");
-                    }
+                    self.assistir = Some(Assistir::new());
                 }
             });
 

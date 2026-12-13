@@ -1,7 +1,8 @@
-//! Tela "Transmitir": escolher o monitor ou a janela, ver a prévia ao vivo e conferir o
-//! vídeo codificado pela placa de vídeo (com um clipe de teste em .mp4).
+//! Tela "Transmitir": escolher o monitor ou a janela, ver a prévia ao vivo, conferir o vídeo
+//! codificado pela placa de vídeo e abrir a transmissão para os amigos assistirem.
 //!
-//! Nesta fase a imagem só fica no próprio PC; o envio para os amigos chega nas próximas fases.
+//! A transmissão (porta, código e quem está assistindo) continua aberta ao trocar de fonte ou
+//! de resolução: o encoder novo passa a mandar os quadros para as mesmas pessoas.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use stream_capture::{Captura, ErroCaptura, Fonte, FonteId, Opcoes};
 use stream_encode::{Config, GravadorMp4, Painel, Resolucao};
+use stream_net::{Emissor, Espectador, Quadro, Transmissao};
 
 /// Duração do clipe de teste.
 const SEGUNDOS_DE_TESTE: f64 = 10.0;
@@ -42,6 +44,13 @@ pub struct Transmitir {
     resolucao: (u32, u32),
     erro: Option<String>,
     medidor: Medidor,
+    /// Transmissão aberta para os amigos.
+    transmissao: Option<Transmissao>,
+    /// Para onde o encoder manda os quadros (a transmissão aberta, se houver).
+    emissor: Arc<Mutex<Option<Emissor>>>,
+    erro_transmissao: Option<String>,
+    /// Taxa de envio de cada pessoa.
+    medidas_espectadores: Vec<(u64, MedidaDeTaxa)>,
 }
 
 impl Transmitir {
@@ -61,6 +70,10 @@ impl Transmitir {
             resolucao: (0, 0),
             erro: None,
             medidor: Medidor::default(),
+            transmissao: None,
+            emissor: Arc::new(Mutex::new(None)),
+            erro_transmissao: None,
+            medidas_espectadores: Vec::new(),
         }
     }
 
@@ -69,15 +82,26 @@ impl Transmitir {
     }
 
     fn iniciar(&mut self, ctx: &egui::Context, fonte: &Fonte) {
-        // Para a captura anterior antes de abrir outra.
-        self.parar();
+        // Para a captura anterior antes de abrir outra (a transmissão continua aberta).
+        self.parar_captura();
         let ctx = ctx.clone();
         let ao_chegar = Arc::new(move || ctx.request_repaint());
 
-        // Cada pacote do encoder vai para o gravador, se houver um clipe sendo gravado.
+        // Cada pacote do encoder vai para quem está assistindo e para o gravador, se houver um
+        // clipe sendo gravado.
         let gravador = Arc::clone(&self.gravador);
         let erro_gravacao = Arc::clone(&self.erro_gravacao);
+        let emissor = Arc::clone(&self.emissor);
         let destino = Box::new(move |pacote: &stream_encode::Pacote| {
+            if let Some(emissor) = travar(&emissor).as_ref()
+                && emissor.tem_espectadores()
+            {
+                emissor.enviar(&Quadro {
+                    dados: pacote.dados.as_slice().into(),
+                    tempo_100ns: pacote.tempo_100ns,
+                    chave: pacote.chave,
+                });
+            }
             let mut gravador = travar(&gravador);
             if let Some(g) = gravador.as_mut()
                 && let Err(e) = g.escrever(pacote)
@@ -102,7 +126,13 @@ impl Transmitir {
         }
     }
 
+    /// Para tudo: a captura e a transmissão.
     fn parar(&mut self) {
+        self.parar_captura();
+        self.encerrar_transmissao();
+    }
+
+    fn parar_captura(&mut self) {
         self.terminar_clipe();
         self.captura = None;
         self.painel = None;
@@ -125,7 +155,7 @@ impl Transmitir {
                 .as_ref()
                 .map(|f| f.nome.clone())
                 .unwrap_or_default();
-            self.parar();
+            self.parar_captura();
             self.erro = Some(match erro {
                 ErroCaptura::FonteIndisponivel => {
                     format!("\"{nome}\" foi fechada ou desconectada. Escolha outra fonte.")
@@ -156,6 +186,12 @@ impl Transmitir {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Acao {
         let ctx = ui.ctx().clone();
         self.receber_quadro(&ctx);
+        // Alguém entrou ou perdeu pacotes: o próximo quadro sai como quadro-chave.
+        if let (Some(transmissao), Some(painel)) = (&self.transmissao, &self.painel)
+            && transmissao.quadro_chave_pedido()
+        {
+            painel.pedir_quadro_chave();
+        }
         let mut acao = Acao::Nenhuma;
 
         egui::Panel::left("fontes")
@@ -269,10 +305,13 @@ impl Transmitir {
                 });
             });
         });
-        ui.weak("Só você vê esta prévia. O envio para os amigos chega nas próximas fases.");
         ui.add_space(4.0);
         self.area_do_envio(ui, &fonte);
-        ui.add_space(6.0);
+        ui.add_space(4.0);
+        ui.separator();
+        self.area_da_transmissao(ui);
+        ui.separator();
+        ui.add_space(4.0);
 
         match &self.previa {
             Some(textura) => {
@@ -303,7 +342,7 @@ impl Transmitir {
             return;
         };
         let estado = painel.estado();
-        self.medida.atualizar(&estado);
+        self.medida.atualizar(estado.quadros, estado.bytes);
 
         let mut nova_resolucao = self.resolucao_envio;
         ui.horizontal(|ui| {
@@ -448,12 +487,163 @@ impl Transmitir {
     }
 }
 
+impl Transmitir {
+    fn abrir_transmissao(&mut self) {
+        match Transmissao::iniciar() {
+            Ok(t) => {
+                *travar(&self.emissor) = Some(t.emissor());
+                self.transmissao = Some(t);
+                self.erro_transmissao = None;
+            }
+            Err(e) => {
+                self.erro_transmissao = Some(format!("Não deu para abrir a transmissão: {e}."));
+            }
+        }
+    }
+
+    fn encerrar_transmissao(&mut self) {
+        *travar(&self.emissor) = None;
+        self.transmissao = None;
+        self.medidas_espectadores.clear();
+    }
+
+    /// Linha "Amigos": abrir a transmissão, o código para assistir e quem está assistindo.
+    fn area_da_transmissao(&mut self, ui: &mut egui::Ui) {
+        if let Some(erro) = &self.erro_transmissao {
+            ui.colored_label(ui.visuals().warn_fg_color, erro);
+        }
+        let Some(transmissao) = &self.transmissao else {
+            ui.horizontal(|ui| {
+                ui.label("Amigos:");
+                if ui
+                    .button("Abrir transmissão")
+                    .on_hover_text(
+                        "Abre a porta para até 3 pessoas assistirem, com conexão direta e cifrada.",
+                    )
+                    .clicked()
+                {
+                    self.abrir_transmissao();
+                }
+                ui.weak("Só você vê esta prévia até abrir a transmissão.");
+            });
+            return;
+        };
+
+        let mut encerrar = false;
+        let codigo_rede = transmissao.codigo_rede_local();
+        let codigo_local = transmissao.codigo_mesmo_pc();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Código para assistir:");
+            match &codigo_rede {
+                Some(codigo) => {
+                    ui.strong(codigo);
+                    if ui
+                        .small_button("Copiar")
+                        .on_hover_text("Para outro PC da mesma rede.")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(codigo.clone());
+                    }
+                    ui.weak("· neste PC:");
+                }
+                None => {
+                    ui.weak("(sem rede local) neste PC:");
+                }
+            }
+            ui.strong(&codigo_local);
+            if ui.small_button("Copiar").clicked() {
+                ui.ctx().copy_text(codigo_local.clone());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Encerrar transmissão").clicked() {
+                    encerrar = true;
+                }
+            });
+        });
+
+        let espectadores = transmissao.espectadores();
+        self.medidas_espectadores
+            .retain(|(id, _)| espectadores.iter().any(|e| e.id == *id));
+        if espectadores.is_empty() {
+            ui.weak(format!(
+                "Ninguém assistindo ainda (até {}). Em quem vai assistir: Assistir → digite o código.",
+                stream_net::MAX_ESPECTADORES
+            ));
+        }
+        for espectador in &espectadores {
+            let taxa = match self
+                .medidas_espectadores
+                .iter_mut()
+                .find(|(id, _)| *id == espectador.id)
+            {
+                Some((_, medida)) => medida,
+                None => {
+                    self.medidas_espectadores
+                        .push((espectador.id, MedidaDeTaxa::default()));
+                    &mut self
+                        .medidas_espectadores
+                        .last_mut()
+                        .expect("acabou de entrar")
+                        .1
+                }
+            };
+            taxa.atualizar(espectador.quadros, espectador.bytes);
+            ui.label(texto_do_espectador(espectador, taxa));
+        }
+        if encerrar {
+            self.encerrar_transmissao();
+        }
+    }
+}
+
+fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
+    if !espectador.conectado {
+        return format!("• {} · conectando…", espectador.endereco.ip());
+    }
+    let codigo = espectador
+        .codigo_seguranca
+        .as_deref()
+        .map(|c| format!(" · código de segurança {c}"))
+        .unwrap_or_default();
+    format!(
+        "• {} · assistindo, conexão direta e cifrada{codigo} · {:.0} quadros/s · {}",
+        espectador.endereco.ip(),
+        taxa.quadros_por_segundo,
+        megabits(taxa.bits_por_segundo)
+    )
+}
+
+/// Quadros e bits por segundo a partir de totais, medidos a cada segundo.
+#[derive(Default)]
+pub struct MedidaDeTaxa {
+    ultima: Option<(Instant, u64, u64)>,
+    pub quadros_por_segundo: f64,
+    pub bits_por_segundo: f64,
+}
+
+impl MedidaDeTaxa {
+    pub fn atualizar(&mut self, quadros: u64, bytes: u64) {
+        let agora = Instant::now();
+        match self.ultima {
+            None => self.ultima = Some((agora, quadros, bytes)),
+            Some((antes, q, b)) => {
+                let passou = agora.duration_since(antes).as_secs_f64();
+                if passou >= 1.0 {
+                    self.quadros_por_segundo = quadros.saturating_sub(q) as f64 / passou;
+                    self.bits_por_segundo = bytes.saturating_sub(b) as f64 * 8.0 / passou;
+                    self.ultima = Some((agora, quadros, bytes));
+                }
+            }
+        }
+    }
+}
+
 fn travar<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// "8,7 Mb/s" ou "950 kb/s".
-fn megabits(bits_por_segundo: f64) -> String {
+pub fn megabits(bits_por_segundo: f64) -> String {
     if bits_por_segundo >= 1_000_000.0 {
         format!("{:.1} Mb/s", bits_por_segundo / 1_000_000.0).replace('.', ",")
     } else {
@@ -489,48 +679,24 @@ fn abrir_pasta_com(caminho: &std::path::Path) {
     let _ = caminho;
 }
 
-/// Quadros e bits por segundo que saem do encoder, medidos a cada segundo.
-#[derive(Default)]
-struct MedidaDoEncoder {
-    ultima: Option<(Instant, u64, u64)>,
-    quadros_por_segundo: f64,
-    bits_por_segundo: f64,
-}
-
-impl MedidaDoEncoder {
-    fn atualizar(&mut self, estado: &stream_encode::Estado) {
-        let agora = Instant::now();
-        match self.ultima {
-            None => self.ultima = Some((agora, estado.quadros, estado.bytes)),
-            Some((antes, quadros, bytes)) => {
-                let passou = agora.duration_since(antes).as_secs_f64();
-                if passou >= 1.0 {
-                    self.quadros_por_segundo =
-                        estado.quadros.saturating_sub(quadros) as f64 / passou;
-                    self.bits_por_segundo =
-                        estado.bytes.saturating_sub(bytes) as f64 * 8.0 / passou;
-                    self.ultima = Some((agora, estado.quadros, estado.bytes));
-                }
-            }
-        }
-    }
-}
+/// Quadros e bits por segundo que saem do encoder.
+type MedidaDoEncoder = MedidaDeTaxa;
 
 /// Conta os quadros mostrados no último segundo.
 #[derive(Default)]
-struct Medidor {
+pub struct Medidor {
     marcas: Vec<Instant>,
 }
 
 impl Medidor {
-    fn contar(&mut self) {
+    pub fn contar(&mut self) {
         let agora = Instant::now();
         self.marcas.push(agora);
         self.marcas
             .retain(|t| agora.duration_since(*t) <= Duration::from_secs(1));
     }
 
-    fn por_segundo(&self) -> f32 {
+    pub fn por_segundo(&self) -> f32 {
         // Se a imagem parou (tela sem mudanças), a conta cai para zero.
         self.marcas
             .iter()
