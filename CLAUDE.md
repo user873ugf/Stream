@@ -37,6 +37,22 @@
 - `stream-decode` (mesmas regras de `unsafe` do `stream-encode`): decodificador H.264 da Microsoft (MFT
   síncrono) com DXVA num dispositivo D3D11 próprio; textura NV12 → cópia de leitura → RGBA na CPU
   (`nv12_para_rgba`, BT.709). Começa em quadro-chave e pede outro quando perde o fio.
+- `stream-audio` (mesmas regras de `unsafe` do `stream-encode`): `CapturaDeSom::iniciar(FonteDeSom, destino)`
+  (thread própria) entrega `PacoteDeAudio` Opus de 20 ms (`opus-pure`, Rust puro) com o momento da primeira
+  amostra no mesmo relógio do vídeo (QPC em 100 ns, o `u64QPCPosition` do WASAPI; se faltar, estima pelo QPC de
+  agora). `FonteDeSom::Aplicativo { pid }` = loopback de processo (`ActivateAudioInterfaceAsync`, inclui os
+  filhos, build 19041+); `PcInteiro` = loopback de processo excluindo o próprio Stream ou, em Windows antigo,
+  loopback clássico da saída padrão. 48 kHz, estéreo, 16 bits com `AUTOCONVERTPCM`. `listar_aplicativos` (sessões
+  de som de todas as saídas, numa thread com COM MTA) e `processo_da_janela` (HWND → pid). `Reprodutor` (quem
+  assiste): decodifica, guarda numa `Fila` por número de amostra e a thread da caixa de som (WASAPI compartilhado
+  na saída padrão, reabre se cair) pede o som do momento em que cada trecho vai ser ouvido. `Sincronia`: atraso
+  do som = max(pacotes de som mais lentos + 30 ms, média do atraso dos quadros de vídeo + 30 ms de decodificar e
+  mostrar); a fila corrige desvios de leve (0,5 %) e salta acima de 100 ms. Só o som espera: a imagem nunca é
+  atrasada.
+- `stream-net` também leva o som: a oferta tem uma mídia de áudio (Opus, sem RED) além do vídeo;
+  `Emissor::enviar_som(&Som)`, `Recepcao::conectar_com_som(..., ao_receber_som)`. Vídeo e som de cada sessão
+  usam a mesma origem de tempo (primeiro quadro ou pacote menos 10 s) no RTP; quem assiste recebe
+  `tempo_100ns` e `chegada` em `QuadroRecebido` e `SomRecebido`.
 - Exemplo `cargo run --example ponta_a_ponta`: captura → encoder → rede → decodificador, sem interface.
 - Prévia: nunca esperar a GPU no aviso de quadro (o Windows segura o dispositivo nesse aviso). A cópia é lida
   com `Map` sem espera, e a thread do quadro só usa `try_lock` no mutex da cópia; senão o encoder cai de
