@@ -304,7 +304,7 @@ impl Multiplos {
         let Ok(pedidos) = self.grupo.0.try_lock() else {
             return;
         };
-        // Os que saíram fecham depois de soltar o pedido (fechar espera a thread do encoder).
+        // Os que saíram fecham depois de soltar o pedido, numa thread à parte (ver abaixo).
         let mut fechar = Vec::new();
         let mut i = 0;
         while i < self.abertos.len() {
@@ -334,7 +334,15 @@ impl Multiplos {
                 .push((*codec, painel.clone(), Box::new(consumidor)));
         }
         drop(pedidos);
-        drop(fechar);
+        if !fechar.is_empty() {
+            // Fechar um encoder espera a thread dele terminar, e no Windows ela pode precisar da
+            // placa de vídeo que a captura segura durante o aviso de quadro: esperar aqui
+            // travava o app inteiro (quem assiste entrava, o codec mudava e o encoder antigo
+            // fechava). Fecha numa thread à parte; a captura segue sem esperar.
+            let _ = std::thread::Builder::new()
+                .name("fechar-encoder".into())
+                .spawn(move || drop(fechar));
+        }
     }
 }
 
