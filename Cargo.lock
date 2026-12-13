@@ -3012,7 +3012,16 @@ name = "stream-app"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "raw-window-handle",
+ "stream-capture",
  "stream-core",
+]
+
+[[package]]
+name = "stream-capture"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

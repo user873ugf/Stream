@@ -1,0 +1,265 @@
+//! Captura de tela do Stream.
+//!
+//! A interface é a mesma em todos os sistemas: [`listar_fontes`] diz o que pode ser
+//! capturado (monitores e janelas), [`Captura::iniciar`] começa a capturar uma fonte e
+//! [`Captura::ultimo_quadro`] entrega o quadro mais recente. Cada sistema tem um módulo
+//! próprio por trás; nesta fase só o Windows (Windows Graphics Capture) está pronto.
+//!
+//! Por enquanto o quadro vem para a memória da CPU já reduzido, para a prévia local.
+//! Quando entrar a codificação, o quadro seguirá direto da GPU para o encoder.
+
+// `unsafe` só é liberado dentro do módulo do sistema (ver Cargo.toml).
+#![deny(unsafe_code)]
+
+use std::fmt;
+use std::sync::Arc;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win;
+#[cfg(windows)]
+use win as sistema;
+
+#[cfg(not(windows))]
+mod outros;
+#[cfg(not(windows))]
+use outros as sistema;
+
+/// Identifica uma fonte de captura. Os números são os identificadores do sistema
+/// (no Windows, `HMONITOR` e `HWND`) e só valem enquanto o monitor ou a janela existirem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FonteId {
+    Monitor(isize),
+    Janela(isize),
+}
+
+/// Algo que pode ser capturado, já com os textos para mostrar na lista.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fonte {
+    pub id: FonteId,
+    /// Ex.: "Monitor 1" ou o título da janela.
+    pub nome: String,
+    /// Ex.: "1920 × 1080 · principal" ou o nome do aplicativo ("chrome.exe").
+    pub detalhe: String,
+}
+
+/// Um quadro pronto para mostrar: RGBA, 8 bits por canal, linha após linha, sem folga.
+#[derive(Clone)]
+pub struct Quadro {
+    pub largura: u32,
+    pub altura: u32,
+    pub rgba: Vec<u8>,
+    /// Tamanho real da fonte, antes da redução para a prévia.
+    pub largura_original: u32,
+    pub altura_original: u32,
+    /// Contador de quadros recebidos desde o início da captura.
+    pub numero: u64,
+}
+
+impl fmt::Debug for Quadro {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Quadro")
+            .field("largura", &self.largura)
+            .field("altura", &self.altura)
+            .field("numero", &self.numero)
+            .finish_non_exhaustive()
+    }
+}
+
+/// O que pode dar errado ao listar ou capturar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErroCaptura {
+    /// Este sistema ainda não tem captura nesta versão do app.
+    NaoSuportado,
+    /// A fonte sumiu (janela fechada, monitor desconectado).
+    FonteIndisponivel,
+    /// Erro do sistema, com a mensagem original.
+    Sistema(String),
+}
+
+impl fmt::Display for ErroCaptura {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ErroCaptura::NaoSuportado => {
+                write!(f, "a captura de tela ainda não funciona neste sistema")
+            }
+            ErroCaptura::FonteIndisponivel => {
+                write!(f, "a janela ou o monitor não está mais disponível")
+            }
+            ErroCaptura::Sistema(msg) => write!(f, "erro do sistema: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ErroCaptura {}
+
+/// Chamado a cada quadro novo (por exemplo, para pedir que a interface se redesenhe).
+/// Roda numa thread de captura, então precisa ser rápido.
+pub type AoChegarQuadro = Arc<dyn Fn() + Send + Sync>;
+
+/// Opções de uma captura.
+#[derive(Debug, Clone, Copy)]
+pub struct Opcoes {
+    /// O quadro entregue é reduzido para caber neste lado maior (em pixels). 0 = sem redução.
+    pub lado_maximo: u32,
+    /// Mostrar o cursor do mouse no quadro.
+    pub mostrar_cursor: bool,
+}
+
+impl Default for Opcoes {
+    fn default() -> Self {
+        Self {
+            lado_maximo: 1280,
+            mostrar_cursor: true,
+        }
+    }
+}
+
+/// O sistema atual tem captura de tela nesta versão?
+pub fn suportado() -> bool {
+    sistema::suportado()
+}
+
+/// Monitores primeiro, depois as janelas visíveis (as do próprio app ficam de fora).
+pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
+    sistema::listar_fontes()
+}
+
+/// Esconde uma janela do próprio app de qualquer captura de tela (fica um buraco no lugar),
+/// para o app não aparecer na transmissão. `janela` é o identificador nativo (no Windows, `HWND`).
+/// Em sistemas sem suporte não faz nada.
+pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
+    sistema::esconder_da_captura(janela)
+}
+
+/// Uma captura em andamento. Para quando é descartada.
+pub struct Captura {
+    interna: sistema::CapturaSistema,
+}
+
+impl Captura {
+    /// Começa a capturar `fonte`. `ao_chegar` é chamado a cada quadro novo.
+    pub fn iniciar(
+        fonte: FonteId,
+        opcoes: Opcoes,
+        ao_chegar: AoChegarQuadro,
+    ) -> Result<Self, ErroCaptura> {
+        Ok(Self {
+            interna: sistema::CapturaSistema::iniciar(fonte, opcoes, ao_chegar)?,
+        })
+    }
+
+    /// Retira o quadro mais recente, se chegou um novo desde a última chamada.
+    pub fn ultimo_quadro(&self) -> Option<Quadro> {
+        self.interna.ultimo_quadro()
+    }
+
+    /// `Some` quando a captura parou sozinha (janela fechada, erro do sistema).
+    pub fn erro(&self) -> Option<ErroCaptura> {
+        self.interna.erro()
+    }
+}
+
+/// Tamanho do quadro reduzido para caber em `lado_maximo`, mantendo a proporção.
+/// Reduz por um fator inteiro (2, 3, 4...), que é barato e não deforma a imagem.
+pub fn tamanho_reduzido(largura: u32, altura: u32, lado_maximo: u32) -> (u32, u32, u32) {
+    let maior = largura.max(altura);
+    let passo = if lado_maximo == 0 || maior <= lado_maximo {
+        1
+    } else {
+        maior.div_ceil(lado_maximo)
+    };
+    (
+        largura.div_ceil(passo).max(1),
+        altura.div_ceil(passo).max(1),
+        passo,
+    )
+}
+
+/// Converte uma imagem BGRA (com `passo_linha` bytes por linha, como vem da GPU) em RGBA,
+/// reduzindo por `passo` (média de cada bloco `passo × passo`). O alfa sai sempre opaco,
+/// porque algumas janelas vêm com alfa zerado.
+pub fn bgra_para_rgba(
+    origem: &[u8],
+    largura: u32,
+    altura: u32,
+    passo_linha: usize,
+    passo: u32,
+) -> Vec<u8> {
+    let passo = passo.max(1) as usize;
+    let (largura, altura) = (largura as usize, altura as usize);
+    let destino_l = largura.div_ceil(passo);
+    let destino_a = altura.div_ceil(passo);
+    let mut destino = Vec::with_capacity(destino_l * destino_a * 4);
+
+    if passo == 1 {
+        for y in 0..altura {
+            let linha = &origem[y * passo_linha..y * passo_linha + largura * 4];
+            for px in linha.as_chunks::<4>().0 {
+                destino.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        return destino;
+    }
+
+    for dy in 0..destino_a {
+        let y0 = dy * passo;
+        let y1 = (y0 + passo).min(altura);
+        for dx in 0..destino_l {
+            let x0 = dx * passo;
+            let x1 = (x0 + passo).min(largura);
+            let (mut b, mut g, mut r, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let linha = &origem[y * passo_linha..];
+                for x in x0..x1 {
+                    let i = x * 4;
+                    b += u32::from(linha[i]);
+                    g += u32::from(linha[i + 1]);
+                    r += u32::from(linha[i + 2]);
+                    n += 1;
+                }
+            }
+            destino.extend_from_slice(&[(r / n) as u8, (g / n) as u8, (b / n) as u8, 255]);
+        }
+    }
+    destino
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn reduz_mantendo_proporcao() {
+        assert_eq!(tamanho_reduzido(1920, 1080, 1280), (960, 540, 2));
+        assert_eq!(tamanho_reduzido(3840, 2160, 1280), (1280, 720, 3));
+        assert_eq!(tamanho_reduzido(800, 600, 1280), (800, 600, 1));
+        assert_eq!(tamanho_reduzido(800, 600, 0), (800, 600, 1));
+    }
+
+    #[test]
+    fn converte_bgra_sem_reduzir_e_ignora_folga_da_linha() {
+        // 2 × 1 pixels, linha com 4 bytes de folga.
+        let origem = [10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99];
+        let rgba = bgra_para_rgba(&origem, 2, 1, 12, 1);
+        assert_eq!(rgba, vec![30, 20, 10, 255, 60, 50, 40, 255]);
+    }
+
+    #[test]
+    fn converte_bgra_reduzindo_pela_media() {
+        // 2 × 2 pixels viram 1 pixel com a média.
+        let origem = [0, 0, 0, 255, 4, 8, 12, 255, 4, 8, 12, 255, 0, 0, 0, 255];
+        let rgba = bgra_para_rgba(&origem, 2, 2, 8, 2);
+        assert_eq!(rgba, vec![6, 4, 2, 255]);
+    }
+
+    #[test]
+    fn listar_nao_falha() {
+        let fontes = listar_fontes();
+        if cfg!(windows) {
+            assert!(fontes.is_ok(), "{fontes:?}");
+        } else {
+            assert_eq!(fontes, Err(ErroCaptura::NaoSuportado));
+        }
+    }
+}
