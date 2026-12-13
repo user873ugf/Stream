@@ -3,6 +3,7 @@
 // No Windows, em release, não abre o console preto junto com a janela.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod assistir;
 mod tela_inicial;
 mod transmitir;
 

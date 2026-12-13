@@ -12,6 +12,7 @@
 #![deny(unsafe_code)]
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use stream_capture::ConsumidorGpu;
@@ -124,17 +125,39 @@ pub struct Estado {
     pub erro: Option<String>,
 }
 
-/// Leitura do [`Estado`] por outra thread.
+/// Leitura do [`Estado`] por outra thread, e pedidos ao encoder.
 #[derive(Clone, Default)]
-pub struct Painel(Arc<Mutex<Estado>>);
+pub struct Painel(Arc<PainelInterno>);
+
+#[derive(Default)]
+struct PainelInterno {
+    estado: Mutex<Estado>,
+    pedido_chave: AtomicBool,
+}
 
 impl Painel {
     pub fn estado(&self) -> Estado {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0
+            .estado
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Pede que o próximo quadro seja um quadro-chave (alguém começou a assistir ou perdeu
+    /// pacotes e precisa de uma imagem completa).
+    pub fn pedir_quadro_chave(&self) {
+        self.0.pedido_chave.store(true, Ordering::Relaxed);
+    }
+
+    /// `true` uma vez depois de um pedido de quadro-chave.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn quadro_chave_pedido(&self) -> bool {
+        self.0.pedido_chave.swap(false, Ordering::Relaxed)
     }
 
     fn alterar(&self, f: impl FnOnce(&mut Estado)) {
-        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        f(&mut self.0.estado.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 

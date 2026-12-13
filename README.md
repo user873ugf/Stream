@@ -11,6 +11,8 @@ Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
 | `crates/stream-core` | Partes comuns sem interface. Codificação e rede entram aqui nas próximas fases. |
 | `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows pronto (Windows Graphics Capture); Linux e macOS numa fase seguinte. |
 | `crates/stream-encode` | Codificação H.264 no encoder de hardware da placa de vídeo (NVENC, AMF ou Quick Sync, pelo Media Foundation), sem o quadro sair da GPU. Grava clipes .mp4 de teste. |
+| `crates/stream-net` | Rede: conexão direta (P2P) e cifrada entre os PCs por WebRTC (ICE, DTLS-SRTP), com o código `IP:porta` da transmissão. |
+| `crates/stream-decode` | Decodificação H.264 de quem assiste, na placa de vídeo (DXVA, pelo Media Foundation) ou no processador. |
 | `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel). |
 
 ## Preparar o Windows (uma vez)
@@ -48,6 +50,31 @@ vídeo codificado em `Vídeos\Stream\teste-1.mp4` (depois `teste-2.mp4`...); **A
 Esse botão é só para testar: ele aparece apenas no `cargo run` (build de desenvolvimento) e some na versão de
 lançamento (`cargo build --release`). O app final não grava nada.
 
+### Testar a transmissão com duas janelas no mesmo PC
+
+1. Abra o app duas vezes. Com o `cargo watch -x run` já rodando num terminal, abra outro terminal na pasta do
+   projeto e rode `cargo run` (ou rode `target\debug\stream.exe` duas vezes).
+2. Na primeira janela: **Transmitir**, escolha um monitor ou uma janela e clique em **Abrir transmissão**.
+   Aparece o **Código para assistir**: um para outro PC da rede (ex.: `192.168.0.10:47800`) e um para este PC
+   (`127.0.0.1:47800`). Se o Windows perguntar sobre o firewall, clique em **Permitir acesso** (sem isso só o
+   teste no mesmo PC funciona).
+3. Na segunda janela: **Assistir**. O código `127.0.0.1:47800` já vem preenchido; clique em **Conectar**.
+4. Em um ou dois segundos o vídeo aparece. A linha de cima mostra "Conexão direta e cifrada", o **código de
+   segurança** (6 dígitos), o tamanho, os quadros por segundo, a taxa e se a decodificação é na placa de vídeo.
+   Na primeira janela a pessoa aparece em **Amigos** com o mesmo código de segurança: se os dois forem iguais,
+   ninguém se meteu no meio da conexão.
+5. **Tela cheia** (ou duplo clique no vídeo) amplia; **Esc** volta. **Sair** desconecta; **Encerrar transmissão**
+   (ou **Parar**) fecha para todos.
+
+Até 3 pessoas podem assistir ao mesmo tempo. Para testar com outro PC da mesma rede, use o código da rede
+local. Pela internet (fora da rede de casa) e convite por link chegam na fase 4.
+
+Também há um teste sem interface, que captura o monitor, transmite para uma recepção no mesmo PC e decodifica:
+
+```powershell
+cargo run --example ponta_a_ponta -- 8
+```
+
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
 retângulo preto (é proposital). Janelas minimizadas não enviam imagem até serem abertas de novo.
 
@@ -75,4 +102,5 @@ O CI roda os mesmos comandos em todos os sistemas a cada pull request.
 
 O desenvolvimento segue fases, cada uma num branch com pull request para revisão.
 A fase 1 fez o esqueleto. A fase 2 fez a captura de monitor e janela no Windows com prévia local e a
-codificação H.264 na placa de vídeo; depois vêm a decodificação em hardware e o envio para os amigos.
+codificação H.264 na placa de vídeo. A fase 3 fez a transmissão direta e cifrada entre dois PCs (WebRTC) e o
+visualizador com decodificação na placa. A fase 4 traz o convite por link, a sala de espera e a identidade.

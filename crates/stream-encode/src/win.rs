@@ -35,13 +35,14 @@ use ::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, 
 use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use ::windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes, IMFDXGIDeviceManager,
-    IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform,
-    METransformHaveOutput, METransformNeedInput, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE,
-    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SINK_WRITER_DISABLE_THROTTLING,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer,
+    IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType,
+    IMFSample, IMFSinkWriter, IMFTransform, METransformHaveOutput, METransformNeedInput,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_LITE,
@@ -762,6 +763,7 @@ fn laco_do_encoder(
     duracao: i64,
 ) -> Resultado<()> {
     let eventos: IMFMediaEventGenerator = transform.cast().map_err(texto)?;
+    let api: Option<ICodecAPI> = transform.cast().ok();
     loop {
         // SAFETY: espera o próximo evento do encoder (bloqueia esta thread, que é só dele).
         let evento = unsafe { eventos.GetEvent(MF_EVENT_FLAG_NONE) }.map_err(texto)?;
@@ -772,6 +774,13 @@ fn laco_do_encoder(
                 return Ok(()); // captura parou
             };
             let amostra = amostra_da_textura(&entrada, duracao)?;
+            if painel.quadro_chave_pedido()
+                && let Some(api) = &api
+            {
+                // SAFETY: valor local; o encoder faz deste quadro um quadro-chave.
+                let _ =
+                    unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &variante_u32(1)) };
+            }
             // SAFETY: amostra válida com a textura NV12 do mesmo dispositivo do encoder.
             unsafe { transform.ProcessInput(0, &amostra, 0) }
                 .map_err(|e| format!("o encoder recusou um quadro: {}", texto(e)))?;

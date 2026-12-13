@@ -14,6 +14,18 @@
   captura chama com a textura de cada quadro; processador de vídeo do D3D11 (BGRA → NV12, tamanho, faixas
   pretas) → encoder H.264 de hardware do Media Foundation (MFT assíncrono, thread própria). `GravadorMp4` grava
   os pacotes sem recodificar. O dispositivo D3D11 é o da captura (suporte a vídeo + proteção multithread).
+- `stream-encode` também tem `Painel::pedir_quadro_chave()` (CODECAPI_AVEncVideoForceKeyFrame).
+- `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL; o certificado usa aws-lc). Quem
+  transmite (`Transmissao`) escuta TCP na porta 47800+ só para trocar SDP (mensagens com tamanho de 4 bytes;
+  `STREAM/1`, `OK`, `ERRO`) e saber quando alguém sai; o vídeo vai por UDP com ICE + DTLS-SRTP. Cada sessão é
+  uma thread que dorme numa fila única (`Entrada`: pacotes UDP das threads de leitura, quadros, parar); um
+  socket por IP local (127.0.0.1 e o da rede), sem STUN/TURN nesta fase. `Emissor::enviar` nunca bloqueia o
+  encoder: fila cheia descarta e a sessão espera o próximo quadro-chave. Código de segurança = FNV das duas
+  impressões DTLS. Teste ponta a ponta em `crates/stream-net/tests`.
+- `stream-decode` (mesmas regras de `unsafe` do `stream-encode`): decodificador H.264 da Microsoft (MFT
+  síncrono) com DXVA num dispositivo D3D11 próprio; textura NV12 → cópia de leitura → RGBA na CPU
+  (`nv12_para_rgba`, BT.709). Começa em quadro-chave e pede outro quando perde o fio.
+- Exemplo `cargo run --example ponta_a_ponta`: captura → encoder → rede → decodificador, sem interface.
 - Prévia: nunca esperar a GPU no aviso de quadro (o Windows segura o dispositivo nesse aviso). A cópia é lida
   com `Map` sem espera, e a thread do quadro só usa `try_lock` no mutex da cópia; senão o encoder cai de
   60 para ~7 quadros/s ou as threads travam.
