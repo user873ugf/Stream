@@ -142,6 +142,21 @@ pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
     sistema::esconder_da_captura(janela)
 }
 
+/// Retângulo de um monitor em pixels físicos (coordenadas da área de trabalho virtual).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaDaTela {
+    pub esquerda: i32,
+    pub topo: i32,
+    pub direita: i32,
+    pub baixo: i32,
+}
+
+/// Área útil (sem a barra de tarefas) do monitor que contém o ponto `(x, y)`, em pixels físicos,
+/// ou do monitor mais perto dele. `None` em sistemas sem suporte.
+pub fn area_util_do_monitor(x: i32, y: i32) -> Option<AreaDaTela> {
+    sistema::area_util_do_monitor(x, y)
+}
+
 /// Uma captura em andamento. Para quando é descartada.
 pub struct Captura {
     interna: sistema::CapturaSistema,

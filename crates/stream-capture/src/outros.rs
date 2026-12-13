@@ -2,7 +2,9 @@
 
 use std::marker::PhantomData;
 
-use crate::{AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro};
+use crate::{
+    AoChegarQuadro, AreaDaTela, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro,
+};
 
 /// Sem captura neste sistema, nunca é criado.
 pub struct QuadroGpu<'a> {
@@ -19,6 +21,10 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
 
 pub fn esconder_da_captura(_janela: isize) -> Result<(), ErroCaptura> {
     Ok(())
+}
+
+pub fn area_util_do_monitor(_x: i32, _y: i32) -> Option<AreaDaTela> {
+    None
 }
 
 pub struct CapturaSistema;

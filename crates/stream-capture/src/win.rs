@@ -20,7 +20,7 @@ use ::windows::Graphics::Capture::{
 use ::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use ::windows::Graphics::DirectX::DirectXPixelFormat;
 use ::windows::Graphics::SizeInt32;
-use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
+use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
@@ -31,7 +31,8 @@ use ::windows::Win32::Graphics::Direct3D11::{
 use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use ::windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice};
 use ::windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use ::windows::Win32::System::Com::CoIncrementMTAUsage;
 use ::windows::Win32::System::Threading::{
@@ -51,8 +52,8 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 use ::windows::core::{BOOL, Interface, PWSTR};
 
 use crate::{
-    AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba,
-    tamanho_reduzido,
+    AoChegarQuadro, AreaDaTela, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro,
+    bgra_para_rgba, tamanho_reduzido,
 };
 
 /// Quadro na GPU entregue ao [`ConsumidorGpu`]. A textura (BGRA) pertence ao Windows e só vale
@@ -94,6 +95,26 @@ pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
 }
 
 // ---------------------------------------------------------------- monitores
+
+pub fn area_util_do_monitor(x: i32, y: i32) -> Option<AreaDaTela> {
+    // SAFETY: só recebe um ponto; com DEFAULTTONEAREST sempre devolve algum monitor.
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` é um MONITORINFO com cbSize certo, como a API pede.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcWork;
+    Some(AreaDaTela {
+        esquerda: r.left,
+        topo: r.top,
+        direita: r.right,
+        baixo: r.bottom,
+    })
+}
 
 unsafe extern "system" fn ao_achar_monitor(
     monitor: HMONITOR,

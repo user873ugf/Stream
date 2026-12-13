@@ -59,6 +59,11 @@
   `Emissor::enviar_som(&Som)`, `Recepcao::conectar_com_som(..., ao_receber_som)`. Vídeo e som de cada sessão
   usam a mesma origem de tempo (primeiro quadro ou pacote menos 10 s) no RTP; quem assiste recebe
   `tempo_100ns` e `chegada` em `QuadroRecebido` e `SomRecebido`.
+- Picture-in-picture de quem assiste (`stream-app/src/pip.rs` + `assistir.rs`): botão PiP ou tecla P; P, Esc ou
+  duplo clique voltam. Só comandos de viewport do egui (sem bordas, `AlwaysOnTop`, 480 × 270 pontos na proporção do
+  vídeo, canto inferior direito da área útil do monitor via `stream_capture::area_util_do_monitor`); arrasta com
+  `StartDrag` e redimensiona com `BeginResize` nas alças. A janela normal é anotada a cada quadro para voltar igual
+  (posição, tamanho, maximizada, tela cheia). A conexão, o decodificador e o som não são tocados.
 - Exemplo `cargo run --example ponta_a_ponta`: captura → encoder → rede → decodificador, sem interface.
 - Prévia: nunca esperar a GPU no aviso de quadro (o Windows segura o dispositivo nesse aviso). A cópia é lida
   com `Map` sem espera, e a thread do quadro só usa `try_lock` no mutex da cópia; senão o encoder cai de
