@@ -3954,7 +3954,9 @@ dependencies = [
  "raw-window-handle",
  "stream-capture",
  "stream-core",
+ "stream-decode",
  "stream-encode",
+ "stream-net",
 ]
 
 [[package]]
@@ -3967,6 +3969,13 @@ dependencies = [
 [[package]]
 name = "stream-core"
 version = "0.1.0"
+
+[[package]]
+name = "stream-decode"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "stream-encode"
