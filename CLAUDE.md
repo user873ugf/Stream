@@ -9,7 +9,13 @@
 - `unsafe` proibido no workspace (`unsafe_code = "forbid"`). Só o `stream-capture` tem lints próprios:
   `unsafe` negado no crate e liberado no módulo de cada sistema, com um comentário `SAFETY:` em cada bloco.
 - A captura no Windows mantém o MTA do COM vivo (`CoIncrementMTAUsage`); sem isso o app cai ao parar uma captura.
-- A janela do app é excluída de qualquer captura (`esconder_da_captura`, `WDA_EXCLUDEFROMCAPTURE`).
+- A janela do app é excluída de qualquer captura (`esconder_da_captura(hwnd, esconder)`, `WDA_EXCLUDEFROMCAPTURE`;
+  antes do Windows 10 2004 cai para `WDA_MONITOR`, janela preta). É a opção "Esconder o Stream da captura de tela"
+  (`Configuracoes::esconder_da_captura`, padrão ligada), aplicada pela `TelaInicial` quando muda.
+- Borda amarela do WGC: `Opcoes::mostrar_borda` (opção "Mostrar borda amarela durante a transmissão", padrão
+  ligada). Desligar pede `GraphicsCaptureAccess::RequestAccessAsync(Borderless)` e usa `IsBorderRequired = false`,
+  que só existe no Windows 11 / build 20348+ (`borda_pode_ser_desligada`); `Captura::borda()` diz o que aconteceu.
+  A API não muda cor nem espessura.
 - `stream-encode` (mesmas regras de `unsafe`): `codificador(config, destino)` devolve um `ConsumidorGpu` que a
   captura chama com a textura de cada quadro; processador de vídeo do D3D11 (BGRA → NV12, tamanho, faixas
   pretas) → encoder H.264 de hardware do Media Foundation (MFT assíncrono, thread própria). `GravadorMp4` grava

@@ -3,7 +3,8 @@
 use std::marker::PhantomData;
 
 use crate::{
-    AoChegarQuadro, AreaDaTela, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
+    Opcoes, Quadro,
 };
 
 /// Sem captura neste sistema, nunca é criado.
@@ -19,8 +20,15 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
     Err(ErroCaptura::NaoSuportado)
 }
 
-pub fn esconder_da_captura(_janela: isize) -> Result<(), ErroCaptura> {
-    Ok(())
+pub fn esconder_da_captura(
+    _janela: isize,
+    _esconder: bool,
+) -> Result<JanelaNaCaptura, ErroCaptura> {
+    Ok(JanelaNaCaptura::Visivel)
+}
+
+pub fn borda_pode_ser_desligada() -> bool {
+    false
 }
 
 pub fn area_util_do_monitor(_x: i32, _y: i32) -> Option<AreaDaTela> {
@@ -41,6 +49,10 @@ impl CapturaSistema {
 
     pub fn ultimo_quadro(&self) -> Option<Quadro> {
         None
+    }
+
+    pub fn borda(&self) -> Borda {
+        Borda::Mostrando
     }
 
     pub fn erro(&self) -> Option<ErroCaptura> {

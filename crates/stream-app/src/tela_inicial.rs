@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use stream_capture::JanelaNaCaptura;
 use stream_core::{VERSION, resumo_do_sistema};
 
 use crate::assistir::Assistir;
@@ -24,36 +25,55 @@ pub struct TelaInicial {
     transmitir: Option<Transmitir>,
     /// Aberta quando o usuário clica em Assistir.
     assistir: Option<Assistir>,
+    /// Janela do app (no Windows, o `HWND`), para escondê-la da captura.
+    janela: Option<isize>,
+    /// Última escolha de esconder da captura aplicada na janela, e o resultado.
+    esconder_aplicado: Option<bool>,
+    janela_na_captura: Option<Result<JanelaNaCaptura, String>>,
 }
 
 impl TelaInicial {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
-        esconder_janela_da_captura(cc);
         Self {
             sistema: resumo_do_sistema(),
             perfil: Rc::new(RefCell::new(Perfil::carregar())),
             configuracoes: None,
             transmitir: None,
             assistir: None,
+            janela: janela_nativa(cc),
+            esconder_aplicado: None,
+            janela_na_captura: None,
+        }
+    }
+
+    /// Aplica a opção "Esconder o Stream da captura de tela" quando ela muda (e ao abrir).
+    /// O app tem uma janela só (o PiP e os menus são a mesma janela), então basta ela.
+    fn aplicar_esconder_da_captura(&mut self) {
+        let esconder = self.perfil.borrow().configuracoes.esconder_da_captura;
+        if self.esconder_aplicado == Some(esconder) {
+            return;
+        }
+        self.esconder_aplicado = Some(esconder);
+        if let Some(janela) = self.janela {
+            self.janela_na_captura = Some(
+                stream_capture::esconder_da_captura(janela, esconder).map_err(|e| e.to_string()),
+            );
         }
     }
 }
 
-/// O app nunca aparece na própria captura: no lugar da janela dele fica um buraco.
-/// Assim a prévia de um monitor não mostra a prévia dentro da prévia.
-fn esconder_janela_da_captura(cc: &eframe::CreationContext<'_>) {
-    let Ok(handle) = cc.window_handle() else {
-        return;
-    };
-    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-        // Falha só em Windows antigos (antes do 10 versão 2004); nesse caso o app aparece.
-        let _ = stream_capture::esconder_da_captura(win32.hwnd.get());
+/// Identificador nativo da janela principal (só no Windows).
+fn janela_nativa(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
     }
 }
 
 impl eframe::App for TelaInicial {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.aplicar_esconder_da_captura();
         if let Some(tela) = &mut self.transmitir {
             match tela.ui(ui) {
                 transmitir::Acao::Nenhuma => {}
@@ -62,6 +82,7 @@ impl eframe::App for TelaInicial {
             return;
         }
         if let Some(tela) = &mut self.configuracoes {
+            tela.janela_na_captura = self.janela_na_captura.clone();
             match tela.ui(ui) {
                 transmitir::Acao::Nenhuma => {}
                 transmitir::Acao::Voltar => self.configuracoes = None,
