@@ -127,7 +127,7 @@ impl Conversor {
             comum.preencher(&mut self.bloco, audivel_em);
             for (saida, entrada) in dados
                 .chunks_exact_mut(self.canais)
-                .zip(self.bloco.chunks_exact(CANAIS))
+                .zip(self.bloco.as_chunks::<CANAIS>().0)
             {
                 distribuir(entrada[0], entrada[1], saida);
             }
