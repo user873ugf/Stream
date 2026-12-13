@@ -4,8 +4,9 @@
 //! [`Decodificador`] tem uma thread própria. Quem recebe o vídeo chama [`Decodificador::enviar`]
 //! com o codec e cada quadro, na ordem em que chegou; a interface pega a imagem mais nova com
 //! [`Decodificador::ultimo_quadro`]. No Windows os decodificadores do Media Foundation usam a
-//! placa de vídeo (DXVA) quando ela oferece; senão decodificam no processador.
-//! [`codecs_suportados`] diz quais codecs este PC decodifica (vai na negociação da conexão).
+//! placa de vídeo (DXVA) quando ela oferece; senão decodificam no processador. No Linux, os
+//! decodificadores do GStreamer (VA-API, NVDEC, FFmpeg, dav1d); no macOS, o VideoToolbox
+//! (H.264 e HEVC). [`codecs_suportados`] diz quais codecs este PC decodifica (vai na negociação da conexão).
 //!
 //! A imagem decodificada (NV12) vira RGBA na CPU, pronta para virar textura na tela.
 
@@ -30,9 +31,15 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as sistema;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as sistema;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod outros;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
 /// Se a fila passar disso, o decodificador está atrasado: pula até o próximo quadro-chave.

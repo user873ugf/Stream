@@ -6,6 +6,9 @@
 //! [`Destino`]; o [`Painel`] mostra o estado. [`GravadorMp4`] salva os pacotes H.264 num
 //! arquivo .mp4, para conferir a imagem codificada.
 //!
+//! Por sistema: Media Foundation no Windows; GStreamer no Linux (VA-API, NVENC, e x264 como
+//! reserva para o H.264); VideoToolbox no macOS (H.264 e HEVC; a Apple não codifica AV1).
+//!
 //! Cada pessoa assistindo pode precisar de um codec diferente (o melhor que o PC dela
 //! decodifica). [`codificadores`] liga vários encoders na mesma captura, um por codec pedido em
 //! [`Grupo::definir_codecs`]. [`codecs_suportados`] diz quais codecs este PC codifica.
@@ -32,9 +35,18 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux as sistema;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac;
+#[cfg(target_os = "macos")]
+use mac as sistema;
+
+#[cfg(any(target_os = "macos", test))]
+mod gravador_mp4;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod outros;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
 /// Resolução máxima do vídeo enviado. A imagem é reduzida para caber, mantendo a proporção.

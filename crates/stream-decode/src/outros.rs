@@ -1,4 +1,4 @@
-//! Sistemas sem decodificador ainda (Linux e macOS chegam numa fase seguinte).
+//! Sistemas sem decodificador (fora Windows, Linux e macOS).
 
 use crate::{CodecDeVideo, QuadroDecodificado};
 

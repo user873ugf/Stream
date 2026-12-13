@@ -1,4 +1,4 @@
-//! Sistemas sem codificação nesta versão (Linux e macOS chegam numa fase seguinte).
+//! Sistemas sem codificação (fora Windows, Linux e macOS).
 
 use stream_capture::{ConsumidorGpu, QuadroGpu};
 

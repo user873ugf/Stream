@@ -28,8 +28,16 @@ gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
 
-# Como o stream-encode: Media Foundation e Direct3D 11 só existem por FFI. `unsafe` negado no
-# crate e liberado só no módulo do Windows, com SAFETY em cada bloco.
+# macOS: VideoToolbox pelas ligações objc2.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-video-toolbox = "0.3"
+block2 = "0.6"
+
+# Como o stream-encode: Media Foundation, Direct3D 11 e VideoToolbox só existem por FFI. `unsafe`
+# negado no crate e liberado só no módulo de cada sistema, com SAFETY em cada bloco.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
