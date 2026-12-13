@@ -9,7 +9,13 @@
 - `unsafe` proibido no workspace (`unsafe_code = "forbid"`). Só o `stream-capture` tem lints próprios:
   `unsafe` negado no crate e liberado no módulo de cada sistema, com um comentário `SAFETY:` em cada bloco.
 - A captura no Windows mantém o MTA do COM vivo (`CoIncrementMTAUsage`); sem isso o app cai ao parar uma captura.
-- A janela do app é excluída de qualquer captura (`esconder_da_captura`, `WDA_EXCLUDEFROMCAPTURE`).
+- A janela do app é excluída de qualquer captura (`esconder_da_captura(hwnd, esconder)`, `WDA_EXCLUDEFROMCAPTURE`;
+  antes do Windows 10 2004 cai para `WDA_MONITOR`, janela preta). É a opção "Esconder o Stream da captura de tela"
+  (`Configuracoes::esconder_da_captura`, padrão ligada), aplicada pela `TelaInicial` quando muda.
+- Borda amarela do WGC: `Opcoes::mostrar_borda` (opção "Mostrar borda amarela durante a transmissão", padrão
+  ligada). Desligar pede `GraphicsCaptureAccess::RequestAccessAsync(Borderless)` e usa `IsBorderRequired = false`,
+  que só existe no Windows 11 / build 20348+ (`borda_pode_ser_desligada`); `Captura::borda()` diz o que aconteceu.
+  A API não muda cor nem espessura.
 - `stream-encode` (mesmas regras de `unsafe`): `codificador(config, destino)` devolve um `ConsumidorGpu` que a
   captura chama com a textura de cada quadro; processador de vídeo do D3D11 (BGRA → NV12, tamanho, faixas
   pretas) → encoder H.264 de hardware do Media Foundation (MFT assíncrono, thread própria). `GravadorMp4` grava
@@ -59,6 +65,11 @@
   `Emissor::enviar_som(&Som)`, `Recepcao::conectar_com_som(..., ao_receber_som)`. Vídeo e som de cada sessão
   usam a mesma origem de tempo (primeiro quadro ou pacote menos 10 s) no RTP; quem assiste recebe
   `tempo_100ns` e `chegada` em `QuadroRecebido` e `SomRecebido`.
+- Picture-in-picture de quem assiste (`stream-app/src/pip.rs` + `assistir.rs`): botão PiP ou tecla P; P, Esc ou
+  duplo clique voltam. Só comandos de viewport do egui (sem bordas, `AlwaysOnTop`, 480 × 270 pontos na proporção do
+  vídeo, canto inferior direito da área útil do monitor via `stream_capture::area_util_do_monitor`); arrasta com
+  `StartDrag` e redimensiona com `BeginResize` nas alças. A janela normal é anotada a cada quadro para voltar igual
+  (posição, tamanho, maximizada, tela cheia). A conexão, o decodificador e o som não são tocados.
 - Exemplo `cargo run --example ponta_a_ponta`: captura → encoder → rede → decodificador, sem interface.
 - Prévia: nunca esperar a GPU no aviso de quadro (o Windows segura o dispositivo nesse aviso). A cópia é lida
   com `Map` sem espera, e a thread do quadro só usa `try_lock` no mutex da cópia; senão o encoder cai de

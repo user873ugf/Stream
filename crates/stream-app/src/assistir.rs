@@ -1,5 +1,6 @@
 //! Tela "Assistir": colar o convite de uma transmissão, esperar quem transmite aprovar,
 //! conectar direto no PC dele e ver a tela e ouvir o som (sincronizado com a imagem).
+//! O vídeo pode ir para tela cheia ou para picture-in-picture (janela pequena sempre por cima).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,6 +13,7 @@ use stream_decode::Decodificador;
 use stream_net::{FaseRecepcao, Recepcao};
 
 use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
+use crate::pip::{self, JanelaAnterior};
 use crate::transmitir::{Acao, MedidaDeTaxa, Medidor, megabits, texto_da_situacao};
 
 pub struct Assistir {
@@ -24,6 +26,13 @@ pub struct Assistir {
     /// Volume do som (0 a 5 = 500 %), guardado entre conexões e no perfil.
     volume: f32,
     mudo: bool,
+    /// Como a janela estava antes do picture-in-picture; `Some` enquanto ele está ligado.
+    pip: Option<JanelaAnterior>,
+    /// Última posição e tamanho da janela normal (sem tela cheia, maximizada ou PiP).
+    janela_normal: Option<(egui::Pos2, egui::Vec2)>,
+    /// Quadros a esperar antes de voltar a anotar a janela normal: depois de sair do PiP, a
+    /// janela leva uns quadros para voltar ao tamanho de antes.
+    esperar_janela: u8,
 }
 
 /// Uma conexão aberta e o decodificador do vídeo dela.
@@ -50,11 +59,14 @@ impl Assistir {
             tela_cheia: false,
             volume: volume.clamp(0.0, stream_audio::GANHO_MAXIMO),
             mudo: false,
+            pip: None,
+            janela_normal: None,
+            esperar_janela: 0,
         }
     }
 
     fn conectar(&mut self, ctx: &egui::Context) {
-        self.sair();
+        self.sair(ctx);
         let ctx_decodificador = ctx.clone();
         let decodificador = Arc::new(Decodificador::novo(Arc::new(move || {
             ctx_decodificador.request_repaint();
@@ -96,18 +108,114 @@ impl Assistir {
         if self.mudo { 0.0 } else { self.volume }
     }
 
-    fn sair(&mut self) {
+    /// Fecha a conexão e devolve a janela ao normal (sem PiP nem tela cheia).
+    fn sair(&mut self, ctx: &egui::Context) {
         self.conexao = None;
-        self.definir_tela_cheia(None, false);
+        if let Some(anterior) = &mut self.pip {
+            anterior.tela_cheia = false;
+        }
+        self.sair_do_pip(ctx);
+        self.definir_tela_cheia(ctx, false);
     }
 
-    fn definir_tela_cheia(&mut self, ctx: Option<&egui::Context>, ligada: bool) {
+    fn definir_tela_cheia(&mut self, ctx: &egui::Context, ligada: bool) {
         if self.tela_cheia != ligada {
             self.tela_cheia = ligada;
-            if let Some(ctx) = ctx {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(ligada));
-            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(ligada));
         }
+    }
+
+    /// Guarda onde está a janela normal, para o PiP voltar para lá (também quando ele começa
+    /// em tela cheia ou com a janela maximizada).
+    fn anotar_janela_normal(&mut self, ctx: &egui::Context) {
+        if self.esperar_janela > 0 {
+            self.esperar_janela -= 1;
+            return;
+        }
+        if self.pip.is_some() || self.tela_cheia {
+            return;
+        }
+        let janela = ctx.input(|i| {
+            let v = i.viewport();
+            let especial = v.maximized == Some(true)
+                || v.fullscreen == Some(true)
+                || v.minimized == Some(true);
+            match (especial, v.outer_rect, v.inner_rect) {
+                (false, Some(fora), Some(dentro)) => Some((fora.min, dentro.size())),
+                _ => None,
+            }
+        });
+        if janela.is_some() {
+            self.janela_normal = janela;
+        }
+    }
+
+    /// Janela pequena, sem bordas e sempre por cima, no canto inferior direito do monitor.
+    /// O vídeo e o som seguem sem parar: só a janela muda.
+    fn entrar_no_pip(&mut self, ctx: &egui::Context) {
+        if self.pip.is_some() {
+            return;
+        }
+        let (fora, maximizada, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.maximized == Some(true), v.monitor_size)
+        });
+        self.pip = Some(JanelaAnterior {
+            normal: self.janela_normal,
+            maximizada,
+            tela_cheia: self.tela_cheia,
+        });
+        self.definir_tela_cheia(ctx, false);
+        if maximizada {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        let video = self
+            .conexao
+            .as_ref()
+            .and_then(|c| c.imagem.as_ref())
+            .map(|t| t.resolution_vec2());
+        let tamanho = pip::tamanho_inicial(video);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(pip::TAMANHO_MINIMO));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(tamanho));
+        if let Some(area) = area_util_do_monitor(ctx, fora, monitor) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pip::posicao_no_canto(
+                area, tamanho,
+            )));
+        }
+    }
+
+    /// Devolve a janela exatamente como estava antes do PiP.
+    fn sair_do_pip(&mut self, ctx: &egui::Context) {
+        let Some(anterior) = self.pip.take() else {
+            return;
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            crate::TAMANHO_MINIMO_DA_JANELA,
+        ));
+        match anterior.normal {
+            Some((posicao, tamanho)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(tamanho));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(posicao));
+            }
+            // Nunca se viu a janela normal (estava maximizada desde o começo): usa o tamanho
+            // de abertura do app, que é para onde ela volta ao sair do maximizado.
+            None => ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                crate::TAMANHO_INICIAL_DA_JANELA,
+            )),
+        }
+        if anterior.maximizada {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        self.definir_tela_cheia(ctx, anterior.tela_cheia);
+        self.esperar_janela = 10;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Acao {
@@ -115,13 +223,28 @@ impl Assistir {
         // Atualiza os números mesmo com a imagem parada.
         ctx.request_repaint_after(Duration::from_millis(250));
         self.atualizar(&ctx);
+        self.anotar_janela_normal(&ctx);
 
-        if self.tela_cheia && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.definir_tela_cheia(Some(&ctx), false);
+        // P liga e desliga o PiP; Esc sai do PiP ou da tela cheia.
+        let (esc, tecla_p) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Escape),
+                i.key_pressed(egui::Key::P),
+            )
+        });
+        let tecla_p = tecla_p && !ctx.egui_wants_keyboard_input();
+        if self.pip.is_some() {
+            if esc || tecla_p {
+                self.sair_do_pip(&ctx);
+            }
+        } else if tecla_p && self.tem_imagem() {
+            self.entrar_no_pip(&ctx);
+        } else if self.tela_cheia && esc {
+            self.definir_tela_cheia(&ctx, false);
         }
 
         let mut acao = Acao::Nenhuma;
-        if !self.tela_cheia {
+        if !self.tela_cheia && self.pip.is_none() {
             egui::Panel::top("assistir_topo").show(ui, |ui| {
                 ui.add_space(6.0);
                 acao = self.barra(ui, &ctx);
@@ -134,11 +257,17 @@ impl Assistir {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
             .show(ui, |ui| self.video(ui, &ctx));
+        if self.pip.is_some() {
+            self.controles_do_pip(&ctx);
+        }
         if matches!(acao, Acao::Voltar) {
-            self.sair();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.sair(&ctx);
         }
         acao
+    }
+
+    fn tem_imagem(&self) -> bool {
+        self.conexao.as_ref().is_some_and(|c| c.imagem.is_some())
     }
 
     /// Pega a imagem nova, repassa pedidos de quadro-chave e vê se a conexão acabou.
@@ -177,8 +306,7 @@ impl Assistir {
         }
         if let FaseRecepcao::Encerrada(motivo) = estado.fase {
             self.aviso = Some(format!("Conexão encerrada: {motivo}."));
-            self.sair();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.sair(ctx);
         }
     }
 
@@ -201,66 +329,113 @@ impl Assistir {
             let enter = campo.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if conectado {
                 if ui.button("Sair").clicked() {
-                    self.sair();
+                    self.sair(ctx);
                 }
-                if self.conexao.as_ref().is_some_and(|c| c.imagem.is_some())
-                    && ui
+                if self.tem_imagem() {
+                    if ui
                         .button("Tela cheia")
                         .on_hover_text("Esc para sair da tela cheia.")
                         .clicked()
-                {
-                    self.definir_tela_cheia(Some(ctx), true);
+                    {
+                        self.definir_tela_cheia(ctx, true);
+                    }
+                    if ui
+                        .button("PiP")
+                        .on_hover_text(
+                            "Picture-in-picture: o vídeo numa janela pequena, sempre por cima \
+                             das outras (atalho P). Arraste para mover, puxe as bordas para \
+                             mudar o tamanho; P, Esc ou duplo clique voltam ao normal.",
+                        )
+                        .clicked()
+                    {
+                        self.entrar_no_pip(ctx);
+                    }
                 }
                 ui.add_space(8.0);
-                let icone = if self.mudo || self.volume == 0.0 {
-                    "🔇"
-                } else {
-                    "🔊"
-                };
-                let mut mudou = false;
-                if ui
-                    .button(icone)
-                    .on_hover_text(if self.mudo {
-                        "Ligar o som"
-                    } else {
-                        "Tirar o som"
-                    })
-                    .clicked()
-                {
-                    self.mudo = !self.mudo;
-                    mudou = true;
-                }
-                let resposta = ui
-                    .add(
-                        egui::Slider::new(&mut self.volume, 0.0..=stream_audio::GANHO_MAXIMO)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .on_hover_text(
-                        "Volume do som da transmissão, até 500 %. Acima de 100 % um limitador \
-                         evita estourar.",
-                    );
-                mudou |= resposta.changed();
-                let porcento = (self.volume * 100.0).round();
-                if porcento > 100.0 {
-                    ui.colored_label(ui.visuals().warn_fg_color, format!("{porcento:.0} %"));
-                } else {
-                    ui.weak(format!("{porcento:.0} %"));
-                }
-                // Lembra o volume ao soltar o controle (não a cada passo do arraste).
-                if resposta.drag_stopped() || (resposta.changed() && !resposta.dragged()) {
-                    let mut perfil = self.perfil.borrow_mut();
-                    perfil.configuracoes.volume_ao_assistir = porcento as u16;
-                    perfil.salvar_configuracoes();
-                }
-                if mudou && let Some(conexao) = &self.conexao {
-                    conexao.reprodutor.definir_volume(self.volume_efetivo());
-                }
+                self.controles_de_som(ui);
             } else if ui.button("Conectar").clicked() || enter {
                 self.conectar(ctx);
             }
         });
         acao
+    }
+
+    /// Botão de mudo, volume (até 500 %) e a porcentagem; usado na barra e no PiP.
+    fn controles_de_som(&mut self, ui: &mut egui::Ui) {
+        let icone = if self.mudo || self.volume == 0.0 {
+            "🔇"
+        } else {
+            "🔊"
+        };
+        let mut mudou = false;
+        if ui
+            .button(icone)
+            .on_hover_text(if self.mudo {
+                "Ligar o som"
+            } else {
+                "Tirar o som"
+            })
+            .clicked()
+        {
+            self.mudo = !self.mudo;
+            mudou = true;
+        }
+        let resposta = ui
+            .add(
+                egui::Slider::new(&mut self.volume, 0.0..=stream_audio::GANHO_MAXIMO)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .on_hover_text(
+                "Volume do som da transmissão, até 500 %. Acima de 100 % um limitador \
+                         evita estourar.",
+            );
+        mudou |= resposta.changed();
+        let porcento = (self.volume * 100.0).round();
+        if porcento > 100.0 {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("{porcento:.0} %"));
+        } else {
+            ui.weak(format!("{porcento:.0} %"));
+        }
+        // Lembra o volume ao soltar o controle (não a cada passo do arraste).
+        if resposta.drag_stopped() || (resposta.changed() && !resposta.dragged()) {
+            let mut perfil = self.perfil.borrow_mut();
+            perfil.configuracoes.volume_ao_assistir = porcento as u16;
+            perfil.salvar_configuracoes();
+        }
+        if mudou && let Some(conexao) = &self.conexao {
+            conexao.reprodutor.definir_volume(self.volume_efetivo());
+        }
+    }
+
+    /// No PiP, com o mouse sobre a janela: som e o botão de voltar ao normal.
+    fn controles_do_pip(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.hover_pos()).is_none() {
+            return;
+        }
+        let largura = ctx.content_rect().width();
+        let mut voltar = false;
+        egui::Area::new(egui::Id::unique("pip_controles"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(egui::Color32::from_black_alpha(200))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = (largura - 200.0).clamp(40.0, 160.0);
+                            self.controles_de_som(ui);
+                            voltar = ui
+                                .button("Sair do PiP")
+                                .on_hover_text("Volta ao normal (P, Esc ou duplo clique).")
+                                .clicked();
+                        });
+                    });
+            });
+        if voltar {
+            self.sair_do_pip(ctx);
+        }
     }
 
     fn linha_de_estado(&self, ui: &mut egui::Ui) {
@@ -379,9 +554,17 @@ impl Assistir {
             });
             return;
         };
+        let no_pip = self.pip.is_some();
+        let janela = ui.max_rect();
         let espaco = ui.available_size();
         let tamanho = textura.resolution_vec2();
         let escala = (espaco.x / tamanho.x).min(espaco.y / tamanho.y);
+        // No PiP quem recebe os cliques é a janela toda (faixas pretas incluídas), logo abaixo.
+        let sentido = if no_pip {
+            egui::Sense::hover()
+        } else {
+            egui::Sense::click()
+        };
         let resposta = ui
             .centered_and_justified(|ui| {
                 ui.add(
@@ -389,15 +572,51 @@ impl Assistir {
                         textura.id(),
                         tamanho * escala,
                     ))
-                    .sense(egui::Sense::click()),
+                    .sense(sentido),
                 )
             })
             .inner;
-        if resposta.double_clicked() {
+        if no_pip {
+            // Arrastar em qualquer lugar move a janela; duplo clique volta ao normal.
+            let fundo = ui.interact(
+                janela,
+                egui::Id::unique("pip_video"),
+                egui::Sense::click_and_drag(),
+            );
+            if fundo.double_clicked() {
+                self.sair_do_pip(ctx);
+            } else if fundo.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            pip::alcas_de_redimensionar(ui, janela);
+        } else if resposta.double_clicked() {
             let ligada = !self.tela_cheia;
-            self.definir_tela_cheia(Some(ctx), ligada);
+            self.definir_tela_cheia(ctx, ligada);
         }
     }
+}
+
+/// Área útil (sem a barra de tarefas) do monitor onde está a janela, em pontos. Se o sistema
+/// não disser, usa o tamanho do monitor a partir do canto da tela.
+fn area_util_do_monitor(
+    ctx: &egui::Context,
+    janela: Option<egui::Rect>,
+    monitor: Option<egui::Vec2>,
+) -> Option<egui::Rect> {
+    // Pixels por ponto da janela: os monitores 4K costumam ter escala de 150 % ou mais.
+    let ppp = ctx.pixels_per_point();
+    if let Some(janela) = janela {
+        let centro = janela.center().to_vec2() * ppp;
+        if let Some(a) =
+            stream_capture::area_util_do_monitor(centro.x.round() as i32, centro.y.round() as i32)
+        {
+            return Some(egui::Rect::from_min_max(
+                egui::pos2(a.esquerda as f32 / ppp, a.topo as f32 / ppp),
+                egui::pos2(a.direita as f32 / ppp, a.baixo as f32 / ppp),
+            ));
+        }
+    }
+    monitor.map(|tamanho| egui::Rect::from_min_size(egui::Pos2::ZERO, tamanho))
 }
 
 fn primeira_maiuscula(texto: &str) -> String {

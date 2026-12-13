@@ -13,14 +13,17 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
+use ::windows::Foundation::Metadata::ApiInformation;
 use ::windows::Foundation::TypedEventHandler;
 use ::windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use ::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use ::windows::Graphics::DirectX::DirectXPixelFormat;
 use ::windows::Graphics::SizeInt32;
-use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
+use ::windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
@@ -31,7 +34,8 @@ use ::windows::Win32::Graphics::Direct3D11::{
 use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use ::windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice};
 use ::windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromPoint,
 };
 use ::windows::Win32::System::Com::CoIncrementMTAUsage;
 use ::windows::Win32::System::Threading::{
@@ -46,13 +50,13 @@ use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use ::windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WS_EX_TOOLWINDOW,
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WS_EX_TOOLWINDOW,
 };
 use ::windows::core::{BOOL, Interface, PWSTR};
 
 use crate::{
-    AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba,
-    tamanho_reduzido,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
+    Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
 };
 
 /// Quadro na GPU entregue ao [`ConsumidorGpu`]. A textura (BGRA) pertence ao Windows e só vale
@@ -87,13 +91,84 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
     Ok(fontes)
 }
 
-pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
-    // SAFETY: só passa um HWND; se não for uma janela válida do processo, a API devolve erro.
-    unsafe { SetWindowDisplayAffinity(HWND(janela as *mut c_void), WDA_EXCLUDEFROMCAPTURE)? };
-    Ok(())
+pub fn esconder_da_captura(janela: isize, esconder: bool) -> Result<JanelaNaCaptura, ErroCaptura> {
+    let hwnd = HWND(janela as *mut c_void);
+    if !esconder {
+        // SAFETY: só passa um HWND; se não for uma janela válida do processo, a API devolve erro.
+        unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE)? };
+        return Ok(JanelaNaCaptura::Visivel);
+    }
+    // Antes do Windows 10 versão 2004 o EXCLUDEFROMCAPTURE vale como MONITOR (janela preta);
+    // lá, ou se ele falhar, pede o MONITOR, que existe desde o Windows 7.
+    let excluida = windows_2004_ou_mais_novo() && {
+        // SAFETY: como acima.
+        unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+    };
+    if excluida {
+        return Ok(JanelaNaCaptura::Escondida);
+    }
+    // SAFETY: como acima.
+    unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR)? };
+    Ok(JanelaNaCaptura::Preta)
+}
+
+/// Windows 10 versão 2004 (build 19041) ou mais novo: o contrato de API universal 10 chegou nele.
+fn windows_2004_ou_mais_novo() -> bool {
+    ApiInformation::IsApiContractPresentByMajor(
+        &"Windows.Foundation.UniversalApiContract".into(),
+        10,
+    )
+    .unwrap_or(false)
+}
+
+pub fn borda_pode_ser_desligada() -> bool {
+    ApiInformation::IsPropertyPresent(
+        &"Windows.Graphics.Capture.GraphicsCaptureSession".into(),
+        &"IsBorderRequired".into(),
+    )
+    .unwrap_or(false)
+}
+
+/// Tenta desligar a borda amarela de `sessao` (antes do StartCapture).
+fn desligar_borda(sessao: &GraphicsCaptureSession) -> Borda {
+    if !borda_pode_ser_desligada() {
+        return Borda::SemSuporte;
+    }
+    // Pede a permissão "sem borda". Apps instalados por pacote precisam declarar uma
+    // capacidade no manifesto; se o Windows negar, a borda continua.
+    let permissao =
+        GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+            .and_then(|pedido| pedido.join());
+    if !matches!(permissao, Ok(AppCapabilityAccessStatus::Allowed)) {
+        return Borda::Negada;
+    }
+    match sessao.SetIsBorderRequired(false) {
+        Ok(()) => Borda::Desligada,
+        Err(_) => Borda::SemSuporte,
+    }
 }
 
 // ---------------------------------------------------------------- monitores
+
+pub fn area_util_do_monitor(x: i32, y: i32) -> Option<AreaDaTela> {
+    // SAFETY: só recebe um ponto; com DEFAULTTONEAREST sempre devolve algum monitor.
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` é um MONITORINFO com cbSize certo, como a API pede.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let r = info.rcWork;
+    Some(AreaDaTela {
+        esquerda: r.left,
+        topo: r.top,
+        direita: r.right,
+        baixo: r.bottom,
+    })
+}
 
 unsafe extern "system" fn ao_achar_monitor(
     monitor: HMONITOR,
@@ -284,6 +359,7 @@ pub struct CapturaSistema {
     compartilhado: Arc<Compartilhado>,
     parar: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    borda: Borda,
 }
 
 impl CapturaSistema {
@@ -296,7 +372,7 @@ impl CapturaSistema {
         manter_mta();
         let compartilhado = Arc::new(Compartilhado::default());
         let (parar_tx, parar_rx) = mpsc::channel::<()>();
-        let (pronto_tx, pronto_rx) = mpsc::channel::<Result<(), ErroCaptura>>();
+        let (pronto_tx, pronto_rx) = mpsc::channel::<Result<Borda, ErroCaptura>>();
 
         let comp = Arc::clone(&compartilhado);
         let thread = thread::Builder::new()
@@ -306,8 +382,8 @@ impl CapturaSistema {
                 let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
                 let comp_fechar = Arc::clone(&comp);
                 match Sessao::abrir(fonte, opcoes, ao_chegar, consumidor, comp) {
-                    Ok(sessao) => {
-                        let _ = pronto_tx.send(Ok(()));
+                    Ok((sessao, borda)) => {
+                        let _ = pronto_tx.send(Ok(borda));
                         // Espera o pedido de parar (ou o dono sumir).
                         let _ = parar_rx.recv();
                         sessao.fechar(&comp_fechar);
@@ -323,10 +399,11 @@ impl CapturaSistema {
             .recv()
             .unwrap_or_else(|_| Err(ErroCaptura::Sistema("a thread de captura parou".into())));
         match resultado {
-            Ok(()) => Ok(Self {
+            Ok(borda) => Ok(Self {
                 compartilhado,
                 parar: Some(parar_tx),
                 thread: Some(thread),
+                borda,
             }),
             Err(e) => {
                 let _ = thread.join();
@@ -347,6 +424,10 @@ impl CapturaSistema {
             let _ = leitura.colher(comp);
         }
         travar(&comp.quadro).take()
+    }
+
+    pub fn borda(&self) -> Borda {
+        self.borda
     }
 
     pub fn erro(&self) -> Option<ErroCaptura> {
@@ -394,7 +475,7 @@ impl Sessao {
         ao_chegar: AoChegarQuadro,
         consumidor: Option<Box<dyn ConsumidorGpu>>,
         comp: Arc<Compartilhado>,
-    ) -> Result<Self, ErroCaptura> {
+    ) -> Result<(Self, Borda), ErroCaptura> {
         if !suportado() {
             return Err(ErroCaptura::NaoSuportado);
         }
@@ -408,9 +489,13 @@ impl Sessao {
         let tamanho = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, FORMATO, BUFFERS, tamanho)?;
         let sessao = pool.CreateCaptureSession(&item)?;
-        // Opcionais: falham em versões antigas do Windows, e tudo bem.
+        // Opcional: falha em versões antigas do Windows, e tudo bem.
         let _ = sessao.SetIsCursorCaptureEnabled(opcoes.mostrar_cursor);
-        let _ = sessao.SetIsBorderRequired(false);
+        let borda = if opcoes.mostrar_borda {
+            Borda::Mostrando
+        } else {
+            desligar_borda(&sessao)
+        };
 
         *travar(&comp.leitura) = Some(Leitura {
             device,
@@ -454,13 +539,14 @@ impl Sessao {
         }))?;
 
         sessao.StartCapture()?;
-        Ok(Self {
+        let sessao = Self {
             item,
             pool,
             sessao,
             token_quadro,
             token_fechou,
-        })
+        };
+        Ok((sessao, borda))
     }
 
     fn fechar(self, comp: &Compartilhado) {

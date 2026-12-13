@@ -114,6 +114,9 @@ pub struct Opcoes {
     pub lado_maximo: u32,
     /// Mostrar o cursor do mouse no quadro.
     pub mostrar_cursor: bool,
+    /// Deixar o Windows desenhar a borda amarela em volta do que está sendo capturado. Desligar
+    /// só funciona onde o Windows permite (ver [`borda_pode_ser_desligada`] e [`Captura::borda`]).
+    pub mostrar_borda: bool,
 }
 
 impl Default for Opcoes {
@@ -121,6 +124,7 @@ impl Default for Opcoes {
         Self {
             lado_maximo: 1280,
             mostrar_cursor: true,
+            mostrar_borda: true,
         }
     }
 }
@@ -135,11 +139,56 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
     sistema::listar_fontes()
 }
 
-/// Esconde uma janela do próprio app de qualquer captura de tela (fica um buraco no lugar),
-/// para o app não aparecer na transmissão. `janela` é o identificador nativo (no Windows, `HWND`).
-/// Em sistemas sem suporte não faz nada.
-pub fn esconder_da_captura(janela: isize) -> Result<(), ErroCaptura> {
-    sistema::esconder_da_captura(janela)
+/// Como uma janela do app aparece nas capturas de tela (desta e de outros programas, como o OBS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JanelaNaCaptura {
+    /// Aparece normalmente.
+    Visivel,
+    /// Some da captura: no lugar dela aparece o que está atrás (Windows 10 versão 2004 ou mais novo).
+    Escondida,
+    /// Windows antigo: no lugar da janela a captura mostra um retângulo preto.
+    Preta,
+}
+
+/// Esconde (ou volta a mostrar) uma janela do próprio app em qualquer captura de tela, para o app
+/// não aparecer na transmissão. `janela` é o identificador nativo (no Windows, um `HWND` de
+/// janela principal). Em sistemas sem suporte não faz nada e responde [`JanelaNaCaptura::Visivel`].
+pub fn esconder_da_captura(janela: isize, esconder: bool) -> Result<JanelaNaCaptura, ErroCaptura> {
+    sistema::esconder_da_captura(janela, esconder)
+}
+
+/// O que aconteceu com a borda amarela que o Windows desenha em volta do que é capturado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Borda {
+    /// A borda aparece (o pedido foi mostrar a borda).
+    Mostrando,
+    /// A borda foi desligada.
+    Desligada,
+    /// Pediu-se para desligar, mas este Windows não deixa (só Windows 11 ou build 20348+).
+    SemSuporte,
+    /// Pediu-se para desligar, mas o Windows negou a permissão.
+    Negada,
+}
+
+/// Este Windows deixa um programa desligar a borda amarela da captura? (Windows 11, ou
+/// Windows 10 build 20348 ou mais novo; o Windows 10 22H2 é o build 19045 e não deixa.)
+pub fn borda_pode_ser_desligada() -> bool {
+    sistema::borda_pode_ser_desligada()
+}
+
+/// Retângulo de um monitor em pixels físicos (coordenadas da área de trabalho virtual).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AreaDaTela {
+    pub esquerda: i32,
+    pub topo: i32,
+    pub direita: i32,
+    pub baixo: i32,
+}
+
+/// Área útil (sem a barra de tarefas) do monitor que contém o ponto `(x, y)`, em pixels físicos,
+/// ou do monitor mais perto dele. `None` em sistemas sem suporte.
+pub fn area_util_do_monitor(x: i32, y: i32) -> Option<AreaDaTela> {
+    sistema::area_util_do_monitor(x, y)
 }
 
 /// Uma captura em andamento. Para quando é descartada.
@@ -164,6 +213,11 @@ impl Captura {
     /// Retira o quadro mais recente, se chegou um novo desde a última chamada.
     pub fn ultimo_quadro(&self) -> Option<Quadro> {
         self.interna.ultimo_quadro()
+    }
+
+    /// Situação da borda amarela nesta captura.
+    pub fn borda(&self) -> Borda {
+        self.interna.borda()
     }
 
     /// `Some` quando a captura parou sozinha (janela fechada, erro do sistema).

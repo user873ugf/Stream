@@ -35,6 +35,10 @@ pub struct Configuracoes {
     pub ganho_do_som: u16,
     /// Volume de quem assiste, em % (0 a 500).
     pub volume_ao_assistir: u16,
+    /// Esconder a janela do Stream de qualquer captura de tela (desta e de outros programas).
+    pub esconder_da_captura: bool,
+    /// Deixar o Windows desenhar a borda amarela em volta do que está sendo transmitido.
+    pub mostrar_borda: bool,
 }
 
 impl Default for Configuracoes {
@@ -50,6 +54,8 @@ impl Default for Configuracoes {
             usar_stun: true,
             ganho_do_som: 100,
             volume_ao_assistir: 100,
+            esconder_da_captura: true,
+            mostrar_borda: true,
         }
     }
 }

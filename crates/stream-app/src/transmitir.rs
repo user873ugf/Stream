@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use stream_audio::{AppComSom, CapturaDeSom, FonteDeSom, PacoteDeAudio};
-use stream_capture::{Captura, ErroCaptura, Fonte, FonteId, Opcoes};
+use stream_capture::{Borda, Captura, ErroCaptura, Fonte, FonteId, Opcoes};
 use stream_encode::{Config, GravadorMp4, Painel, Resolucao};
 use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Som, Transmissao};
 
@@ -154,7 +154,11 @@ impl Transmitir {
         };
         let (codificador, painel) = stream_encode::codificador(config, destino);
 
-        match Captura::iniciar(fonte.id, Opcoes::default(), ao_chegar, Some(codificador)) {
+        let opcoes = Opcoes {
+            mostrar_borda: self.perfil.borrow().configuracoes.mostrar_borda,
+            ..Opcoes::default()
+        };
+        match Captura::iniciar(fonte.id, opcoes, ao_chegar, Some(codificador)) {
             Ok(captura) => {
                 self.captura = Some(captura);
                 self.painel = Some(painel);
@@ -319,6 +323,20 @@ impl Transmitir {
     fn area_da_previa(&mut self, ui: &mut egui::Ui) {
         if let Some(erro) = &self.erro {
             ui.colored_label(ui.visuals().warn_fg_color, erro);
+            ui.add_space(6.0);
+        }
+        let motivo_da_borda = match self.captura.as_ref().map(Captura::borda) {
+            Some(Borda::SemSuporte) => Some(
+                "A borda amarela continua: este Windows não deixa desligá-la (só o Windows 11 \
+                 deixa).",
+            ),
+            Some(Borda::Negada) => {
+                Some("A borda amarela continua: o Windows não deu permissão para desligá-la.")
+            }
+            _ => None,
+        };
+        if let Some(motivo) = motivo_da_borda {
+            ui.weak(motivo);
             ui.add_space(6.0);
         }
 

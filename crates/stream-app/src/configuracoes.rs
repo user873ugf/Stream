@@ -1,5 +1,5 @@
 //! Tela "Configurações": nome, identidade, modo de encontro (servidor ou descentralizado),
-//! STUN e pessoas conhecidas.
+//! STUN, o que aparece na captura de tela (o próprio app e a borda amarela) e pessoas conhecidas.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use stream_net::encontro::Canal;
 use stream_net::{PORTA_DO_SERVIDOR, RELAYS_PADRAO, SERVIDOR_PADRAO};
+
+use stream_capture::JanelaNaCaptura;
 
 use crate::perfil::{Modo, Perfil};
 use crate::transmitir::Acao;
@@ -18,6 +20,8 @@ pub struct Configuracoes {
     relays: String,
     /// Teste de conexão com o meio de encontro escolhido.
     teste: Option<Result<(Canal, Instant), String>>,
+    /// Resultado de esconder a janela da captura (preenchido pela tela inicial).
+    pub janela_na_captura: Option<Result<JanelaNaCaptura, String>>,
 }
 
 impl Configuracoes {
@@ -27,6 +31,7 @@ impl Configuracoes {
             perfil,
             relays,
             teste: None,
+            janela_na_captura: None,
         }
     }
 
@@ -108,6 +113,9 @@ impl Configuracoes {
              direto e cifrado. Em algumas redes (4G e de empresas, com NAT simétrico) a conexão \
              direta não abre, e este app ainda não usa relay (TURN).",
         );
+        ui.add_space(14.0);
+
+        self.captura_de_tela(ui);
         ui.add_space(14.0);
 
         self.conhecidos(ui);
@@ -225,6 +233,69 @@ impl Configuracoes {
                 }
             }
         });
+    }
+
+    fn captura_de_tela(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Captura de tela");
+        let mut mudou = false;
+        {
+            let mut perfil = self.perfil.borrow_mut();
+            mudou |= ui
+                .checkbox(
+                    &mut perfil.configuracoes.esconder_da_captura,
+                    "Esconder o Stream da captura de tela",
+                )
+                .changed();
+        }
+        ui.weak(
+            "A janela do Stream some da transmissão e de outros programas que capturam a tela \
+             (OBS, Discord, prints): no lugar dela aparece o que está atrás. Vale na hora. \
+             Desligado, quem assiste vê o Stream, e a prévia de um monitor mostra a prévia \
+             dentro dela.",
+        );
+        match &self.janela_na_captura {
+            Some(Ok(JanelaNaCaptura::Preta)) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Este Windows é anterior à versão 2004: no lugar do Stream aparece um \
+                     retângulo preto.",
+                );
+            }
+            Some(Err(erro)) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("Não deu para mudar: {erro}."),
+                );
+            }
+            _ => {}
+        }
+        ui.add_space(6.0);
+
+        let pode_tirar = stream_capture::borda_pode_ser_desligada();
+        {
+            let mut perfil = self.perfil.borrow_mut();
+            mudou |= ui
+                .checkbox(
+                    &mut perfil.configuracoes.mostrar_borda,
+                    "Mostrar borda amarela durante a transmissão",
+                )
+                .changed();
+        }
+        ui.weak(
+            "É o Windows que desenha essa borda, só na sua tela, para lembrar o que está sendo \
+             transmitido; quem assiste não a vê. Dá só para ligar ou desligar: o Windows não deixa \
+             mudar a cor nem a espessura. Vale na próxima vez que escolher o que transmitir.",
+        );
+        if !pode_tirar && !self.perfil.borrow().configuracoes.mostrar_borda {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Este Windows não deixa desligar a borda: isso só existe no Windows 11. No \
+                 Windows 10 ela continua aparecendo.",
+            );
+        }
+        if mudou {
+            self.salvar();
+        }
     }
 
     fn conhecidos(&mut self, ui: &mut egui::Ui) {
