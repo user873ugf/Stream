@@ -23,9 +23,10 @@ use ::windows::Graphics::SizeInt32;
 use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, RECT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use ::windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -50,8 +51,20 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 use ::windows::core::{BOOL, Interface, PWSTR};
 
 use crate::{
-    AoChegarQuadro, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+    AoChegarQuadro, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Opcoes, Quadro, bgra_para_rgba,
+    tamanho_reduzido,
 };
+
+/// Quadro na GPU entregue ao [`ConsumidorGpu`]. A textura (BGRA) pertence ao Windows e só vale
+/// durante a chamada: quem precisar dela depois copia para uma textura própria. A parte útil é o
+/// retângulo `largura × altura` a partir do canto superior esquerdo (a textura pode ser maior).
+pub struct QuadroGpu<'a> {
+    pub textura: &'a ID3D11Texture2D,
+    pub largura: u32,
+    pub altura: u32,
+    /// Momento da captura, em unidades de 100 ns (relógio do sistema).
+    pub tempo_100ns: i64,
+}
 
 impl From<::windows::core::Error> for ErroCaptura {
     fn from(e: ::windows::core::Error) -> Self {
@@ -272,6 +285,7 @@ impl CapturaSistema {
         fonte: FonteId,
         opcoes: Opcoes,
         ao_chegar: AoChegarQuadro,
+        consumidor: Option<Box<dyn ConsumidorGpu>>,
     ) -> Result<Self, ErroCaptura> {
         manter_mta();
         let compartilhado = Arc::new(Compartilhado::default());
@@ -284,7 +298,7 @@ impl CapturaSistema {
             .spawn(move || {
                 // SAFETY: inicializa o WinRT nesta thread nova; o resultado "já iniciado" é aceito.
                 let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-                match Sessao::abrir(fonte, opcoes, ao_chegar, comp) {
+                match Sessao::abrir(fonte, opcoes, ao_chegar, consumidor, comp) {
                     Ok(sessao) => {
                         let _ = pronto_tx.send(Ok(()));
                         // Espera o pedido de parar (ou o dono sumir).
@@ -361,6 +375,7 @@ impl Sessao {
         fonte: FonteId,
         opcoes: Opcoes,
         ao_chegar: AoChegarQuadro,
+        consumidor: Option<Box<dyn ConsumidorGpu>>,
         comp: Arc<Compartilhado>,
     ) -> Result<Self, ErroCaptura> {
         if !suportado() {
@@ -387,6 +402,7 @@ impl Sessao {
             leitura: None,
             tamanho,
             numero: 0,
+            consumidor,
         });
         let comp_quadro = Arc::clone(&comp);
         let avisar = Arc::clone(&ao_chegar);
@@ -452,6 +468,22 @@ fn criar_item(fonte: FonteId) -> Result<GraphicsCaptureItem, ErroCaptura> {
 }
 
 fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
+    // Com suporte a vídeo, o encoder usa o mesmo dispositivo (o quadro não sai da GPU).
+    // Placas sem esse suporte ainda capturam; só a codificação na placa fica indisponível.
+    let (device, contexto) =
+        criar_d3d11_com(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
+            .or_else(|_| criar_d3d11_com(D3D11_CREATE_DEVICE_BGRA_SUPPORT))?;
+    // O encoder usa o dispositivo em outra thread: liga a proteção multithread do contexto.
+    if let Ok(multithread) = device.cast::<ID3D11Multithread>() {
+        // SAFETY: só liga uma opção do dispositivo.
+        let _ = unsafe { multithread.SetMultithreadProtected(true) };
+    }
+    Ok((device, contexto))
+}
+
+fn criar_d3d11_com(
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
     let mut device = None;
     let mut contexto = None;
     // SAFETY: ponteiros de saída apontam para Options locais.
@@ -460,7 +492,7 @@ fn criar_d3d11() -> Result<(ID3D11Device, ID3D11DeviceContext), ErroCaptura> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            flags,
             None,
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -485,6 +517,7 @@ struct Copiador {
     leitura: Option<ID3D11Texture2D>,
     tamanho: SizeInt32,
     numero: u64,
+    consumidor: Option<Box<dyn ConsumidorGpu>>,
 }
 
 // SAFETY: o dispositivo D3D11 é multithread (free-threaded) e as texturas e o IDirect3DDevice
@@ -513,12 +546,6 @@ impl Copiador {
             pool.Recreate(&self.d3d, FORMATO, BUFFERS, tamanho)?;
         }
 
-        // A interface ainda não pegou o quadro anterior: pula a cópia (economiza CPU).
-        if travar(&comp.quadro).is_some() {
-            let _ = quadro.Close();
-            return Ok(false);
-        }
-
         let acesso: IDirect3DDxgiInterfaceAccess = quadro.Surface()?.cast()?;
         // SAFETY: a superfície do quadro é uma textura D3D11 do nosso dispositivo.
         let textura: ID3D11Texture2D = unsafe { acesso.GetInterface()? };
@@ -528,6 +555,22 @@ impl Copiador {
 
         let largura = (tamanho.Width.max(1) as u32).min(desc.Width);
         let altura = (tamanho.Height.max(1) as u32).min(desc.Height);
+
+        // Primeiro o encoder, que recebe todos os quadros direto na GPU.
+        if let Some(consumidor) = &mut self.consumidor {
+            consumidor.quadro(&QuadroGpu {
+                textura: &textura,
+                largura,
+                altura,
+                tempo_100ns: quadro.SystemRelativeTime()?.Duration,
+            });
+        }
+
+        // A interface ainda não pegou o quadro anterior: pula a cópia (economiza CPU).
+        if travar(&comp.quadro).is_some() {
+            let _ = quadro.Close();
+            return Ok(false);
+        }
         let leitura = self.textura_de_leitura(&desc)?;
 
         let mut mapa = D3D11_MAPPED_SUBRESOURCE::default();

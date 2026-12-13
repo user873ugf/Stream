@@ -49,7 +49,7 @@ impl Transmitir {
         self.parar();
         let ctx = ctx.clone();
         let ao_chegar = Arc::new(move || ctx.request_repaint());
-        match Captura::iniciar(fonte.id, Opcoes::default(), ao_chegar) {
+        match Captura::iniciar(fonte.id, Opcoes::default(), ao_chegar, None) {
             Ok(captura) => {
                 self.captura = Some(captura);
                 self.atual = Some((fonte.id, fonte.nome.clone()));
