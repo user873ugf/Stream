@@ -10,6 +10,7 @@ Roda em Windows 10/11, macOS 10.15+ e Linux (Wayland ou X11).
 | `crates/stream-app` | O app com interface (egui sobre wgpu). Gera o executável `stream`. |
 | `crates/stream-core` | Partes comuns sem interface. Codificação e rede entram aqui nas próximas fases. |
 | `crates/stream-capture` | Captura de tela: lista monitores e janelas e entrega os quadros. Windows pronto (Windows Graphics Capture); Linux e macOS numa fase seguinte. |
+| `crates/stream-encode` | Codificação H.264 no encoder de hardware da placa de vídeo (NVENC, AMF ou Quick Sync, pelo Media Foundation), sem o quadro sair da GPU. Grava clipes .mp4 de teste. |
 | `.github/workflows/ci.yml` | CI: formatação, clippy, testes e build em Windows, Linux (x86_64 e ARM64) e macOS (Apple Silicon e Intel). |
 
 ## Preparar o Windows (uma vez)
@@ -40,6 +41,11 @@ A primeira vez demora alguns minutos (baixa e compila as dependências). Depois 
 3. Clique em um item: a prévia ao vivo aparece à direita, com a resolução e os quadros por segundo.
 4. Clique em outro item para trocar, em **Parar** para encerrar e em **← Voltar** para a tela inicial.
 
+Abaixo da prévia fica a linha **Envio**: o encoder da sua placa de vídeo (por exemplo "NVIDIA H.264 Encoder
+MFT"), o tamanho do vídeo, os quadros por segundo e a taxa de bits. Com a tela parada a taxa cai, o que é
+normal. Em **Envio** dá para escolher 720p, 1080p, 1440p ou Original. O botão **Gravar 10 s de teste** salva o
+vídeo codificado em `Vídeos\Stream\teste-1.mp4` (depois `teste-2.mp4`...); **Abrir pasta** mostra o arquivo.
+
 A janela do Stream não aparece na própria captura: na prévia de um monitor, no lugar dela fica um
 retângulo preto (é proposital). Janelas minimizadas não enviam imagem até serem abertas de novo.
 
@@ -66,5 +72,5 @@ O CI roda os mesmos comandos em todos os sistemas a cada pull request.
 ## Plano
 
 O desenvolvimento segue fases, cada uma num branch com pull request para revisão.
-A fase 1 fez o esqueleto. A fase 2 começa pela captura de monitor e janela no Windows com prévia local;
-depois vêm a codificação em hardware e o envio para os amigos.
+A fase 1 fez o esqueleto. A fase 2 fez a captura de monitor e janela no Windows com prévia local e a
+codificação H.264 na placa de vídeo; depois vêm a decodificação em hardware e o envio para os amigos.
