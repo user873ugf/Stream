@@ -1,19 +1,28 @@
-//! Lado de quem assiste: conecta no código da transmissão e recebe o vídeo.
+//! Lado de quem assiste: entra na sala do convite, pede para entrar, espera a aprovação e
+//! recebe o vídeo pela conexão direta.
 
-use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use str0m::change::SdpAnswer;
-use str0m::media::{Direction, MediaKind};
+use str0m::change::SdpOffer;
 
+use crate::encontro::convite::{Convite, hex, resumo};
+use crate::encontro::cripto::{self, Efemera, b64, de_b64_32};
+use crate::encontro::protocolo::{Mensagem, limpar_nome};
+use crate::encontro::{Canal, SituacaoEncontro};
 use crate::sessao::{
     self, Compartilhado, Entrada, EstadoSessao, Papel, Sessao, Sockets, TAMANHO_DA_FILA, travar,
 };
-use crate::transmissao::vigiar_tcp;
-use crate::{ErroRede, ler_codigo, sinalizacao};
+use crate::{ConfigConexao, ErroRede, Pessoa};
+
+/// De quanto em quanto tempo repetir o pedido (e a resposta) enquanto não há notícia.
+const REPETIR: Duration = Duration::from_secs(4);
+
+/// Sem nenhuma resposta de quem transmite por este tempo, desiste.
+const PRAZO_SEM_RESPOSTA: Duration = Duration::from_secs(45);
 
 /// Um quadro H.264 recebido (Annex B), na ordem em que chegou.
 pub struct QuadroRecebido {
@@ -25,7 +34,11 @@ pub struct QuadroRecebido {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaseRecepcao {
-    /// Procurando a transmissão e abrindo a conexão direta.
+    /// Entrando na sala e procurando quem transmite.
+    Procurando,
+    /// Quem transmite recebeu o pedido e ainda não aprovou.
+    Esperando,
+    /// Aprovado: abrindo a conexão direta.
     Conectando,
     /// Conexão direta e cifrada aberta.
     Conectada,
@@ -36,7 +49,9 @@ pub enum FaseRecepcao {
 #[derive(Debug, Clone)]
 pub struct EstadoRecepcao {
     pub fase: FaseRecepcao,
-    pub endereco: SocketAddr,
+    /// Quem transmite (nome e identidade), quando já respondeu.
+    pub anfitriao: Option<Pessoa>,
+    pub encontro: SituacaoEncontro,
     pub codigo_seguranca: Option<String>,
     pub quadros: u64,
     pub bytes: u64,
@@ -44,41 +59,63 @@ pub struct EstadoRecepcao {
 
 /// Conexão com uma transmissão. Fecha ao ser descartada.
 pub struct Recepcao {
-    endereco: SocketAddr,
     estado: Compartilhado,
+    info: Arc<Mutex<Info>>,
     controle: Arc<Mutex<Controle>>,
     thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
+struct Info {
+    fase: Option<FaseRecepcao>,
+    anfitriao: Option<Pessoa>,
+    encontro: SituacaoEncontro,
+}
+
+#[derive(Default)]
 struct Controle {
     fila: Option<SyncSender<Entrada>>,
-    tcp: Option<TcpStream>,
-    /// Pediram para sair antes da sessão começar.
+    /// Pediram para sair.
     cancelada: bool,
 }
 
 impl Recepcao {
-    /// Começa a conectar em segundo plano. Só falha na hora se o código for inválido; o resto
+    /// Começa a conectar em segundo plano. Só falha na hora se o convite for inválido; o resto
     /// aparece em [`Recepcao::estado`]. `ao_receber` roda na thread da rede para cada quadro.
     pub fn conectar(
-        codigo: &str,
+        convite: &str,
+        config: ConfigConexao,
         ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
     ) -> Result<Self, ErroRede> {
-        let endereco = ler_codigo(codigo)?;
+        let convite = Convite::ler(convite)?;
         let estado: Compartilhado = Arc::new(Mutex::new(EstadoSessao::default()));
+        let info = Arc::new(Mutex::new(Info {
+            fase: Some(FaseRecepcao::Procurando),
+            ..Info::default()
+        }));
         let controle = Arc::new(Mutex::new(Controle::default()));
-        let (estado_t, controle_t) = (Arc::clone(&estado), Arc::clone(&controle));
+        let (estado_t, info_t, controle_t) = (
+            Arc::clone(&estado),
+            Arc::clone(&info),
+            Arc::clone(&controle),
+        );
         let thread = thread::Builder::new()
             .name("recepcao".into())
             .spawn(move || {
-                if let Err(e) = rodar(endereco, ao_receber, &estado_t, &controle_t) {
+                if let Err(e) = rodar(
+                    &convite,
+                    &config,
+                    ao_receber,
+                    &estado_t,
+                    &info_t,
+                    &controle_t,
+                ) {
                     travar(&estado_t).fim = Some(e.0);
                 }
             })?;
         Ok(Self {
-            endereco,
             estado,
+            info,
             controle,
             thread: Some(thread),
         })
@@ -86,14 +123,16 @@ impl Recepcao {
 
     pub fn estado(&self) -> EstadoRecepcao {
         let estado = travar(&self.estado).clone();
+        let info = travar(&self.info);
         let fase = match (&estado.fim, estado.conectada) {
             (Some(motivo), _) => FaseRecepcao::Encerrada(motivo.clone()),
             (None, true) => FaseRecepcao::Conectada,
-            (None, false) => FaseRecepcao::Conectando,
+            (None, false) => info.fase.clone().unwrap_or(FaseRecepcao::Procurando),
         };
         EstadoRecepcao {
             fase,
-            endereco: self.endereco,
+            anfitriao: info.anfitriao.clone(),
+            encontro: info.encontro.clone(),
             codigo_seguranca: estado.codigo_seguranca,
             quadros: estado.quadros,
             bytes: estado.bytes,
@@ -116,9 +155,6 @@ impl Drop for Recepcao {
             if let Some(fila) = &controle.fila {
                 let _ = fila.try_send(Entrada::Parar("você saiu".into()));
             }
-            if let Some(tcp) = &controle.tcp {
-                let _ = tcp.shutdown(std::net::Shutdown::Both);
-            }
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -126,58 +162,188 @@ impl Drop for Recepcao {
     }
 }
 
+/// Conversa pela sala: o que é preciso para selar mensagens e conferir quem transmite.
+struct Sala {
+    convite: Convite,
+    identidade: cripto::Identidade,
+    eu: String,
+    canal: Canal,
+}
+
+impl Sala {
+    fn selar(&self, mensagem: &Mensagem) -> Vec<u8> {
+        cripto::selar(
+            &self.convite.chave,
+            &self.convite.sala,
+            &self.identidade,
+            &mensagem.json(),
+        )
+    }
+
+    /// Próxima mensagem para este lado (ou para todos), com quem a assinou.
+    fn receber(&mut self, prazo: Duration) -> Option<(Mensagem, [u8; 32])> {
+        let envelope = self.canal.receber(prazo)?;
+        let (corpo, identidade) =
+            cripto::abrir(&self.convite.chave, &self.convite.sala, &envelope)?;
+        let mensagem = Mensagem::ler(&corpo)?;
+        if mensagem.para().is_some_and(|p| p != self.eu) {
+            return None;
+        }
+        Some((mensagem, identidade))
+    }
+}
+
 fn rodar(
-    endereco: SocketAddr,
+    convite: &Convite,
+    config: &ConfigConexao,
     ao_receber: Box<dyn FnMut(QuadroRecebido) + Send>,
     estado: &Compartilhado,
+    info: &Arc<Mutex<Info>>,
     controle: &Arc<Mutex<Controle>>,
 ) -> Result<(), ErroRede> {
-    let mut tcp = TcpStream::connect_timeout(&endereco, Duration::from_secs(5)).map_err(|_| {
-        ErroRede(format!(
-            "ninguém respondeu em {endereco} (confira o código e se a transmissão está aberta)"
-        ))
-    })?;
-    let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(Duration::from_secs(10)))?;
-    {
-        let mut c = travar(controle);
-        if c.cancelada {
+    let mut sala = Sala {
+        convite: convite.clone(),
+        identidade: config.identidade.clone(),
+        eu: hex(&cripto::aleatorio::<8>()),
+        canal: Canal::abrir(&config.encontro, &convite.sala)?,
+    };
+    let efemera = Efemera::nova();
+    let pedido = sala.selar(&Mensagem::Pedido {
+        de: sala.eu.clone(),
+        nome: limpar_nome(&config.nome),
+        efemera: b64(&efemera.publica),
+    });
+
+    // 1. Pedir para entrar até quem transmite aceitar ou recusar.
+    let inicio = Instant::now();
+    let mut ultimo_envio: Option<Instant> = None;
+    // Quem transmite: número na sala e identidade (a primeira que responder).
+    let mut anfitriao: Option<(String, [u8; 32])> = None;
+    let aceito = loop {
+        if travar(controle).cancelada {
             return Ok(());
         }
-        c.tcp = Some(tcp.try_clone()?);
-    }
+        let situacao = sala.canal.situacao();
+        travar(info).encontro = situacao.clone();
+        if ultimo_envio.is_none_or(|t| t.elapsed() > REPETIR) && situacao.conectados > 0 {
+            sala.canal.enviar(&pedido);
+            ultimo_envio = Some(Instant::now());
+        }
+        if anfitriao.is_none() && inicio.elapsed() > PRAZO_SEM_RESPOSTA {
+            return Err(ErroRede(match situacao.erro {
+                Some(erro) if situacao.conectados == 0 => {
+                    format!("não deu para chegar ao meio de encontro: {erro}")
+                }
+                _ => "ninguém respondeu ao convite (confira o código, se a transmissão está \
+                      aberta e se os dois usam o mesmo modo de encontro nas Configurações)"
+                    .into(),
+            }));
+        }
+        let Some((mensagem, identidade)) = sala.receber(Duration::from_millis(100)) else {
+            continue;
+        };
+        // Depois da primeira resposta, só vale o que vier da mesma identidade.
+        if anfitriao
+            .as_ref()
+            .is_some_and(|(de, id)| *de != mensagem.de() || *id != identidade)
+        {
+            continue;
+        }
+        let pessoa = |nome: &str| Pessoa {
+            nome: limpar_nome(nome),
+            identidade,
+            resumo: resumo(&identidade),
+        };
+        match mensagem {
+            Mensagem::NaFila { de, nome, .. } => {
+                anfitriao = Some((de, identidade));
+                let mut i = travar(info);
+                i.anfitriao = Some(pessoa(&nome));
+                i.fase = Some(FaseRecepcao::Esperando);
+            }
+            Mensagem::Recusado { motivo, .. } => {
+                return Err(ErroRede(format!("não entrou: {motivo}")));
+            }
+            Mensagem::Encerrada { .. } if anfitriao.is_some() => {
+                return Err(ErroRede("a transmissão terminou".into()));
+            }
+            Mensagem::Aceito {
+                de,
+                nome,
+                efemera: efemera_dele,
+                efemera_do_pedido,
+                oferta,
+                ..
+            } if de_b64_32(&efemera_do_pedido) == Some(efemera.publica) => {
+                let Some(efemera_dele) = de_b64_32(&efemera_dele) else {
+                    continue;
+                };
+                anfitriao = Some((de.clone(), identidade));
+                {
+                    let mut i = travar(info);
+                    i.anfitriao = Some(pessoa(&nome));
+                    i.fase = Some(FaseRecepcao::Conectando);
+                }
+                break (de, efemera_dele, oferta);
+            }
+            _ => {}
+        }
+    };
+    let (de_anfitriao, efemera_dele, oferta) = aceito;
+    let identidade_anfitriao = anfitriao.map(|(_, id)| id).unwrap_or_default();
 
+    // 2. Abrir a oferta (só esta ponta consegue) e responder.
+    let chave = efemera.chave_do_par(&efemera_dele, &convite.sala)?;
+    let oferta = SdpOffer::from_sdp_string(&chave.decifrar(&oferta)?)
+        .map_err(|e| ErroRede(format!("oferta inválida: {e}")))?;
     let mut rtc = sessao::nova_rtc();
     let (fila, recebe) = mpsc::sync_channel(TAMANHO_DA_FILA);
-    let sockets = Sockets::abrir(&mut rtc, &fila)?;
-    let mut mudanca = rtc.sdp_api();
-    mudanca.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-    let (oferta, pendente) = mudanca
-        .apply()
-        .ok_or_else(|| ErroRede("não deu para montar a oferta".into()))?;
-    sinalizacao::enviar(&mut tcp, sinalizacao::VERSAO, &oferta.to_sdp_string())?;
-
-    let (cabecalho, corpo) = sinalizacao::receber(&mut tcp)
-        .map_err(|e| ErroRede(format!("a transmissão não respondeu: {e}")))?;
-    match cabecalho.as_str() {
-        "OK" => {}
-        "ERRO" => return Err(ErroRede(format!("a transmissão recusou: {corpo}"))),
-        _ => return Err(ErroRede("resposta inesperada da transmissão".into())),
-    }
-    let resposta = SdpAnswer::from_sdp_string(&corpo)
-        .map_err(|e| ErroRede(format!("resposta inválida: {e}")))?;
-    rtc.sdp_api()
-        .accept_answer(pendente, resposta)
-        .map_err(|e| ErroRede(format!("não deu para aceitar a resposta: {e}")))?;
+    let sockets = Sockets::abrir(&mut rtc, &fila, config.usar_stun)?;
+    let resposta = rtc
+        .sdp_api()
+        .accept_offer(oferta)
+        .map_err(|e| ErroRede(format!("não deu para aceitar a oferta: {e}")))?;
+    let resposta = sala.selar(&Mensagem::Resposta {
+        de: sala.eu.clone(),
+        para: de_anfitriao.clone(),
+        efemera_do_aceito: b64(&efemera_dele),
+        resposta: chave.cifrar(&resposta.to_sdp_string()),
+    });
+    sala.canal.enviar(&resposta);
 
     {
         let mut c = travar(controle);
         if c.cancelada {
+            let saiu = sala.selar(&Mensagem::Saiu {
+                de: sala.eu.clone(),
+                para: de_anfitriao,
+            });
+            sala.canal.enviar(&saiu);
             return Ok(());
         }
         c.fila = Some(fila.clone());
     }
-    vigiar_tcp(tcp, fila, "quem transmitia encerrou a transmissão");
+
+    // 3. Enquanto o vídeo corre, outra thread cuida da sala: repete a resposta até conectar,
+    // avisa se quem transmite encerrar e diz "saí" ao terminar.
+    let fim = Arc::new(AtomicBool::new(false));
+    let vigia = {
+        let fim = Arc::clone(&fim);
+        let estado = Arc::clone(estado);
+        let info = Arc::clone(info);
+        thread::Builder::new().name("sala".into()).spawn(move || {
+            vigiar_sala(
+                sala,
+                &de_anfitriao,
+                identidade_anfitriao,
+                &resposta,
+                &fila,
+                &estado,
+                &info,
+                &fim,
+            );
+        })?
+    };
     let sessao = Sessao::nova(
         rtc,
         sockets,
@@ -185,5 +351,48 @@ fn rodar(
         Arc::clone(estado),
     );
     sessao.rodar(recebe);
+    fim.store(true, Ordering::Relaxed);
+    let _ = vigia.join();
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vigiar_sala(
+    mut sala: Sala,
+    de_anfitriao: &str,
+    identidade_anfitriao: [u8; 32],
+    resposta: &[u8],
+    fila: &SyncSender<Entrada>,
+    estado: &Compartilhado,
+    info: &Arc<Mutex<Info>>,
+    fim: &AtomicBool,
+) {
+    let inicio = Instant::now();
+    let mut ultimo_envio = Instant::now();
+    while !fim.load(Ordering::Relaxed) {
+        travar(info).encontro = sala.canal.situacao();
+        let conectada = travar(estado).conectada;
+        if !conectada
+            && ultimo_envio.elapsed() > REPETIR
+            && inicio.elapsed() < Duration::from_secs(30)
+        {
+            sala.canal.enviar(resposta);
+            ultimo_envio = Instant::now();
+        }
+        if let Some((Mensagem::Encerrada { de }, identidade)) =
+            sala.receber(Duration::from_millis(100))
+            && de == de_anfitriao
+            && identidade == identidade_anfitriao
+        {
+            let _ = fila.try_send(Entrada::Parar(
+                "quem transmitia encerrou a transmissão".into(),
+            ));
+        }
+    }
+    let saiu = sala.selar(&Mensagem::Saiu {
+        de: sala.eu.clone(),
+        para: de_anfitriao.to_string(),
+    });
+    sala.canal.enviar(&saiu);
+    // Descartar a sala manda o aviso e fecha a conexão com o meio de encontro.
 }

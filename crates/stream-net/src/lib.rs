@@ -1,32 +1,56 @@
 //! Rede do Stream: o vídeo vai direto de um PC para o outro (P2P), cifrado, sem servidor no meio.
 //!
-//! - [`Transmissao`] (quem transmite) espera conexões numa porta TCP. Quem quiser assistir usa o
-//!   código da transmissão, `IP:porta` (ex.: `192.168.0.10:47800`, ou `127.0.0.1:47800` no mesmo PC).
-//! - [`Recepcao`] (quem assiste) conecta nesse endereço.
+//! - [`Transmissao`] (quem transmite) sorteia um **código de convite** (`k7m2-q9xa-4rtz-p8wd`),
+//!   entra na sala dele por um meio de encontro ([`Encontro`]: servidor ou relays Nostr) e mostra
+//!   quem pediu para entrar (**sala de espera**). Só quem é aceito recebe o endereço de rede.
+//! - [`Recepcao`] (quem assiste) entra na mesma sala com o convite e pede para entrar.
 //!
-//! A conexão TCP só troca as descrições da sessão (SDP) e avisa quando alguém sai. O vídeo vai
-//! por WebRTC sobre UDP: ICE escolhe o caminho direto entre os dois PCs, DTLS combina as chaves
-//! e SRTP cifra cada pacote de vídeo. Cada lado mostra um código de segurança de 6 dígitos,
-//! tirado das impressões digitais dos certificados DTLS dos dois: se for igual nos dois PCs,
-//! ninguém se meteu no meio.
+//! O meio de encontro só repassa mensagens cifradas com a chave do convite e assinadas com a
+//! **identidade** de cada pessoa ([`Identidade`], Ed25519). As descrições da sessão (SDP, com
+//! os endereços e as impressões dos certificados DTLS) vão cifradas só para a outra ponta.
+//! Depois, o vídeo vai por WebRTC sobre UDP: ICE acha o caminho direto (com ajuda de STUN
+//! público para atravessar o roteador), DTLS combina as chaves e SRTP cifra cada pacote. Cada
+//! lado mostra um código de segurança de 6 dígitos tirado dos dois certificados DTLS.
 //!
-//! Esta fase não usa STUN nem TURN: funciona no mesmo PC e na mesma rede local. Convite por link,
-//! sala de espera e identidade (que assina a troca de SDP) chegam na fase 4.
+//! Sem relay TURN: em NAT simétrico (algumas redes 4G e de empresas) a conexão direta pode
+//! não abrir.
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::Arc;
 
+pub mod encontro;
 mod recepcao;
 mod sessao;
-mod sinalizacao;
+mod stun;
 mod transmissao;
 
+pub use encontro::cripto::Identidade;
+pub use encontro::{Encontro, PORTA_DO_SERVIDOR, RELAYS_PADRAO, SERVIDOR_PADRAO, SituacaoEncontro};
 pub use recepcao::{EstadoRecepcao, FaseRecepcao, QuadroRecebido, Recepcao};
-pub use transmissao::{Emissor, Espectador, Transmissao};
+pub use transmissao::{Emissor, Espectador, PedidoDeEntrada, Transmissao};
 
-/// Porta TCP padrão da transmissão (se estiver ocupada, usa uma das seguintes).
-pub const PORTA_PADRAO: u16 = 47800;
+/// O que os dois lados precisam para conectar.
+#[derive(Debug, Clone)]
+pub struct ConfigConexao {
+    /// Por onde achar a outra ponta.
+    pub encontro: Encontro,
+    /// Identidade deste PC (assina tudo o que vai pela sala).
+    pub identidade: Identidade,
+    /// Nome mostrado para a outra ponta.
+    pub nome: String,
+    /// Perguntar o endereço público a servidores STUN (para conectar redes diferentes).
+    pub usar_stun: bool,
+}
+
+/// Uma pessoa do outro lado: o nome que ela escolheu e a identidade (chave pública).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pessoa {
+    pub nome: String,
+    pub identidade: [u8; 32],
+    /// Resumo da identidade para conferir a olho (`7f3k-q2m9`).
+    pub resumo: String,
+}
 
 /// Quantas pessoas podem assistir ao mesmo tempo.
 pub const MAX_ESPECTADORES: usize = 3;
@@ -92,23 +116,6 @@ fn ips_locais() -> Vec<IpAddr> {
     ips
 }
 
-/// Lê um código de transmissão: `IP:porta`, ou só `IP` (porta padrão).
-pub fn ler_codigo(codigo: &str) -> Result<SocketAddr, ErroRede> {
-    let codigo = codigo.trim();
-    if codigo.is_empty() {
-        return Err(ErroRede("digite o código da transmissão".into()));
-    }
-    if let Ok(endereco) = codigo.parse::<SocketAddr>() {
-        return Ok(endereco);
-    }
-    if let Ok(ip) = codigo.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, PORTA_PADRAO));
-    }
-    Err(ErroRede(format!(
-        "\"{codigo}\" não é um código válido (o formato é IP:porta, ex.: 127.0.0.1:{PORTA_PADRAO})"
-    )))
-}
-
 /// Código de segurança de 6 dígitos ("482 913") tirado das impressões digitais DTLS dos dois
 /// lados. A ordem não importa: os dois PCs calculam o mesmo número.
 pub fn codigo_de_seguranca(a: &[u8], b: &[u8]) -> String {
@@ -127,20 +134,6 @@ pub fn codigo_de_seguranca(a: &[u8], b: &[u8]) -> String {
 #[cfg(test)]
 mod testes {
     use super::*;
-
-    #[test]
-    fn le_codigos() {
-        assert_eq!(
-            ler_codigo(" 127.0.0.1:47801 ").unwrap(),
-            "127.0.0.1:47801".parse().unwrap()
-        );
-        assert_eq!(
-            ler_codigo("192.168.0.10").unwrap(),
-            "192.168.0.10:47800".parse().unwrap()
-        );
-        assert!(ler_codigo("").is_err());
-        assert!(ler_codigo("abc").is_err());
-    }
 
     #[test]
     fn codigo_de_seguranca_nao_depende_da_ordem() {

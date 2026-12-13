@@ -18,7 +18,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc, RtcConfig};
 
 use crate::recepcao::QuadroRecebido;
-use crate::{ErroRede, Quadro, codigo_de_seguranca, ips_locais};
+use crate::{ErroRede, Quadro, codigo_de_seguranca, ips_locais, stun};
 
 /// Tamanho da fila de cada sessão (pacotes UDP e quadros).
 pub const TAMANHO_DA_FILA: usize = 1024;
@@ -99,10 +99,21 @@ pub struct Sockets {
 
 impl Sockets {
     /// Abre um socket UDP por IP local, registra cada um como candidato ICE e começa a ler.
-    pub fn abrir(rtc: &mut Rtc, fila: &SyncSender<Entrada>) -> Result<Self, ErroRede> {
+    /// Com `usar_stun`, também pergunta a servidores STUN o endereço público de cada socket da
+    /// rede (candidato "server reflexive"), para conectar PCs em redes diferentes.
+    pub fn abrir(
+        rtc: &mut Rtc,
+        fila: &SyncSender<Entrada>,
+        usar_stun: bool,
+    ) -> Result<Self, ErroRede> {
         let parar = Arc::new(AtomicBool::new(false));
         let mut sockets = Vec::new();
         let mut leitores = Vec::new();
+        let servidores_stun = if usar_stun {
+            stun::resolver_servidores()
+        } else {
+            Vec::new()
+        };
         for ip in ips_locais() {
             let socket = match abrir_socket(SocketAddr::new(ip, 0)) {
                 Ok(s) => s,
@@ -113,6 +124,13 @@ impl Sockets {
                 continue;
             };
             rtc.add_local_candidate(candidato);
+            if !ip.is_loopback()
+                && let Some(publico) = stun::endereco_publico(&socket, &servidores_stun)
+                && publico != endereco
+                && let Ok(candidato) = Candidate::server_reflexive(publico, endereco, "udp")
+            {
+                rtc.add_local_candidate(candidato);
+            }
             let leitor = socket.try_clone()?;
             let fila = fila.clone();
             let parar = Arc::clone(&parar);
@@ -208,6 +226,8 @@ pub struct Sessao {
     inicio: Instant,
     /// Vídeo enviado (quem transmite): mídia e tipo de pacote negociados.
     envio: Option<(Mid, Pt)>,
+    /// Mídia de vídeo criada na oferta de quem transmite.
+    mid_envio: Option<Mid>,
     /// Só envia a partir do próximo quadro-chave (quem acabou de entrar não decodifica o resto).
     esperando_chave: bool,
     /// Vídeo recebido (quem assiste).
@@ -224,9 +244,28 @@ impl Sessao {
             estado,
             inicio: Instant::now(),
             envio: None,
+            mid_envio: None,
             esperando_chave: true,
             recebimento: None,
             ultimo_pedido: None,
+        }
+    }
+
+    /// Quem transmite faz a oferta e já sabe qual é a mídia de vídeo.
+    pub fn com_midia_de_envio(mut self, mid: Mid) -> Self {
+        self.mid_envio = Some(mid);
+        self
+    }
+
+    /// Mídia e tipo de pacote H.264 negociados para enviar.
+    fn resolver_envio(&mut self, mid: Mid) {
+        let pt = self.rtc.writer(mid).and_then(|w| {
+            w.payload_params()
+                .find(|p| p.spec().codec == str0m::format::Codec::H264)
+                .map(|p| p.pt())
+        });
+        if let Some(pt) = pt {
+            self.envio = Some((mid, pt));
         }
     }
 
@@ -248,7 +287,8 @@ impl Sessao {
             let agora = Instant::now();
             if !self.conectada() && agora.duration_since(self.inicio) > PRAZO_PARA_CONECTAR {
                 return "não deu para abrir a conexão direta entre os dois PCs (confira o \
-                        firewall e se os dois estão na mesma rede)"
+                        firewall; em algumas redes, como 4G e de empresas, o NAT não deixa \
+                        a conexão direta passar)"
                     .into();
             }
             let espera = prazo
@@ -333,16 +373,7 @@ impl Sessao {
             }
             Event::Closed => return Err("o outro lado encerrou a conexão".into()),
             Event::MediaAdded(midia) if midia.kind == MediaKind::Video => match &self.papel {
-                Papel::Transmite { .. } => {
-                    let pt = self.rtc.writer(midia.mid).and_then(|w| {
-                        w.payload_params()
-                            .find(|p| p.spec().codec == str0m::format::Codec::H264)
-                            .map(|p| p.pt())
-                    });
-                    if let Some(pt) = pt {
-                        self.envio = Some((midia.mid, pt));
-                    }
-                }
+                Papel::Transmite { .. } => self.resolver_envio(midia.mid),
                 Papel::Assiste { .. } => self.recebimento = Some(midia.mid),
             },
             Event::KeyframeRequest(_) => {
@@ -374,6 +405,11 @@ impl Sessao {
     }
 
     fn enviar_quadro(&mut self, quadro: Quadro) {
+        if self.envio.is_none()
+            && let Some(mid) = self.mid_envio
+        {
+            self.resolver_envio(mid);
+        }
         let Papel::Transmite {
             pedido_chave,
             perdeu_quadro,
