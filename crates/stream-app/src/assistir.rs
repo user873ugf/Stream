@@ -1,5 +1,5 @@
 //! Tela "Assistir": colar o convite de uma transmissão, esperar quem transmite aprovar,
-//! conectar direto no PC dele e ver a tela.
+//! conectar direto no PC dele e ver a tela e ouvir o som (sincronizado com a imagem).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
+use stream_audio::Reprodutor;
 use stream_decode::Decodificador;
 use stream_net::{FaseRecepcao, Recepcao};
 
@@ -20,6 +21,9 @@ pub struct Assistir {
     /// Erro ao conectar ou motivo do fim da última conexão.
     aviso: Option<String>,
     tela_cheia: bool,
+    /// Volume do som (0 a 1), guardado entre conexões.
+    volume: f32,
+    mudo: bool,
 }
 
 /// Uma conexão aberta e o decodificador do vídeo dela.
@@ -27,6 +31,7 @@ struct Conexao {
     // A recepção vem antes do decodificador: ao fechar, para primeiro de receber quadros.
     recepcao: Recepcao,
     decodificador: Arc<Decodificador>,
+    reprodutor: Arc<Reprodutor>,
     imagem: Option<egui::TextureHandle>,
     medidor: Medidor,
     taxa: MedidaDeTaxa,
@@ -42,6 +47,8 @@ impl Assistir {
             conexao: None,
             aviso: None,
             tela_cheia: false,
+            volume: 1.0,
+            mudo: false,
         }
     }
 
@@ -51,14 +58,29 @@ impl Assistir {
         let decodificador = Arc::new(Decodificador::novo(Arc::new(move || {
             ctx_decodificador.request_repaint();
         })));
-        let d = Arc::clone(&decodificador);
+        let reprodutor = Arc::new(Reprodutor::novo());
+        reprodutor.definir_volume(self.volume_efetivo());
+        let (d, r_video, r_som) = (
+            Arc::clone(&decodificador),
+            Arc::clone(&reprodutor),
+            Arc::clone(&reprodutor),
+        );
         let conexao = self.perfil.borrow().conexao();
-        match Recepcao::conectar(&self.convite, conexao, Box::new(move |q| d.enviar(q.dados))) {
+        let ao_receber = Box::new(move |q: stream_net::QuadroRecebido| {
+            // O som usa a chegada de cada quadro para sair junto com a imagem.
+            r_video.video_chegou(q.tempo_100ns, q.chegada);
+            d.enviar(q.dados);
+        });
+        let ao_receber_som = Box::new(move |s: stream_net::SomRecebido| {
+            r_som.som_chegou(&s.dados, s.tempo_100ns, s.chegada);
+        });
+        match Recepcao::conectar_com_som(&self.convite, conexao, ao_receber, ao_receber_som) {
             Ok(recepcao) => {
                 self.aviso = None;
                 self.conexao = Some(Conexao {
                     recepcao,
                     decodificador,
+                    reprodutor,
                     imagem: None,
                     medidor: Medidor::default(),
                     taxa: MedidaDeTaxa::default(),
@@ -67,6 +89,10 @@ impl Assistir {
             }
             Err(e) => self.aviso = Some(primeira_maiuscula(&e.to_string())),
         }
+    }
+
+    fn volume_efetivo(&self) -> f32 {
+        if self.mudo { 0.0 } else { self.volume }
     }
 
     fn sair(&mut self) {
@@ -182,6 +208,36 @@ impl Assistir {
                 {
                     self.definir_tela_cheia(Some(ctx), true);
                 }
+                ui.add_space(8.0);
+                let icone = if self.mudo || self.volume == 0.0 {
+                    "🔇"
+                } else {
+                    "🔊"
+                };
+                let mut mudou = false;
+                if ui
+                    .button(icone)
+                    .on_hover_text(if self.mudo {
+                        "Ligar o som"
+                    } else {
+                        "Tirar o som"
+                    })
+                    .clicked()
+                {
+                    self.mudo = !self.mudo;
+                    mudou = true;
+                }
+                mudou |= ui
+                    .add(
+                        egui::Slider::new(&mut self.volume, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    )
+                    .on_hover_text("Volume do som da transmissão")
+                    .changed();
+                if mudou && let Some(conexao) = &self.conexao {
+                    conexao.reprodutor.definir_volume(self.volume_efetivo());
+                }
             } else if ui.button("Conectar").clicked() || enter {
                 self.conectar(ctx);
             }
@@ -252,6 +308,15 @@ impl Assistir {
                     ));
                 }
                 partes.push(format!("{:.0} quadros/s", conexao.medidor.por_segundo()));
+                let som = conexao.reprodutor.estado();
+                partes.push(match (&som.erro, som.recebendo, som.atraso_ms) {
+                    (Some(_), true, _) => "som chegando, mas sem caixa de som".into(),
+                    (None, true, Some(espera)) => {
+                        format!("som sincronizado (espera {espera:.0} ms)")
+                    }
+                    (None, true, None) => "som chegando".into(),
+                    (_, false, _) => "sem som".into(),
+                });
                 partes.push(megabits(conexao.taxa.bits_por_segundo));
                 if decodificador.na_placa {
                     partes.push("decodificando na placa de vídeo".into());
@@ -265,6 +330,12 @@ impl Assistir {
                     );
                 if let Some((_, reconhecimento, true)) = &quem {
                     ui.colored_label(ui.visuals().warn_fg_color, reconhecimento);
+                }
+                if let (Some(erro), true) = (&som.erro, som.recebendo) {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("Problema com o som: {erro}."),
+                    );
                 }
                 if let Some(erro) = &decodificador.erro {
                     ui.colored_label(
