@@ -118,6 +118,9 @@ pela internet de verdade, usando os relays Nostr e STUN:
 cargo run --example ponta_a_ponta -- 8
 ```
 
+O primeiro envia em 1080p; para medir outra resolução, antes rode `$env:STREAM_ENVIO = "4k"` (ou `720p`,
+`1440p`, `original`). No fim ele mostra os quadros por segundo enviados e decodificados.
+
 ```powershell
 cargo test -p stream-net --test internet -- --ignored --nocapture
 ```

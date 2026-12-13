@@ -210,6 +210,9 @@ pub fn tem_quadro_chave(dados: &[u8]) -> bool {
 ///
 /// `y` tem `altura` linhas de `passo` bytes; `uv` tem `altura / 2` linhas de `passo` bytes,
 /// com U e V intercalados. Só os primeiros `largura` pixels de cada linha são usados.
+///
+/// Imagens grandes são divididas em faixas de linhas, uma por núcleo do processador (um quadro
+/// 4K tem 8,3 milhões de pixels: numa thread só não passaria de ~25 quadros/s).
 pub fn nv12_para_rgba(
     y: &[u8],
     uv: &[u8],
@@ -218,31 +221,81 @@ pub fn nv12_para_rgba(
     altura: usize,
     rgba: &mut Vec<u8>,
 ) {
-    rgba.clear();
-    rgba.resize(largura * altura * 4, 255);
-    for linha in 0..altura {
-        let y_linha = &y[linha * passo..linha * passo + largura];
-        let uv_linha = &uv[(linha / 2) * passo..(linha / 2) * passo + largura.div_ceil(2) * 2];
-        let saida = &mut rgba[linha * largura * 4..(linha + 1) * largura * 4];
-        for (x, (pixel, &luma)) in saida
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(y_linha)
-            .enumerate()
-        {
-            let u = i32::from(uv_linha[x & !1]) - 128;
-            let v = i32::from(uv_linha[(x & !1) + 1]) - 128;
-            let c = (i32::from(luma) - 16) * 298;
-            // Coeficientes BT.709 em ponto fixo (× 256).
-            let r = (c + 459 * v + 128) >> 8;
-            let g = (c - 55 * u - 136 * v + 128) >> 8;
-            let b = (c + 541 * u + 128) >> 8;
-            pixel[0] = r.clamp(0, 255) as u8;
-            pixel[1] = g.clamp(0, 255) as u8;
-            pixel[2] = b.clamp(0, 255) as u8;
-        }
+    let tamanho = largura * altura * 4;
+    if rgba.len() != tamanho {
+        // Zerado direto pelo sistema (sem preencher byte a byte); todo byte é escrito abaixo.
+        *rgba = vec![0; tamanho];
     }
+    if tamanho == 0 {
+        return;
+    }
+    let threads = if largura * altura < PIXELS_PARA_DIVIDIR {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAXIMO_DE_THREADS)
+    };
+    // Faixas com número par de linhas, para cada linha de cor (UV) ficar numa faixa só.
+    let linhas_por_faixa = altura.div_ceil(threads).next_multiple_of(2);
+    let faixa = |primeira: usize, saida: &mut [u8]| {
+        for (n, saida_linha) in saida.chunks_exact_mut(largura * 4).enumerate() {
+            let linha = primeira + n;
+            let y_linha = &y[linha * passo..linha * passo + largura];
+            let uv_linha = &uv[(linha / 2) * passo..(linha / 2) * passo + largura.div_ceil(2) * 2];
+            converter_linha(y_linha, uv_linha, saida_linha);
+        }
+    };
+    if threads == 1 {
+        faixa(0, rgba);
+        return;
+    }
+    std::thread::scope(|escopo| {
+        for (n, saida) in rgba.chunks_mut(linhas_por_faixa * largura * 4).enumerate() {
+            let faixa = &faixa;
+            escopo.spawn(move || faixa(n * linhas_por_faixa, saida));
+        }
+    });
+}
+
+/// Abaixo disto (~ 640 × 400) a imagem é convertida numa thread só.
+const PIXELS_PARA_DIVIDIR: usize = 256_000;
+const MAXIMO_DE_THREADS: usize = 8;
+
+/// Uma linha: os pixels vão de dois em dois, que dividem o mesmo U e V.
+fn converter_linha(y: &[u8], uv: &[u8], saida: &mut [u8]) {
+    let (pares_saida, resto_saida) = saida.as_chunks_mut::<8>();
+    let (pares_y, resto_y) = y.as_chunks::<2>();
+    let pares_uv = uv.as_chunks::<2>().0;
+    for ((pixels, lumas), cor) in pares_saida.iter_mut().zip(pares_y).zip(pares_uv) {
+        let (r, g, b) = crominancia(cor);
+        pixels[..4].copy_from_slice(&pixel(lumas[0], r, g, b));
+        pixels[4..].copy_from_slice(&pixel(lumas[1], r, g, b));
+    }
+    // Largura ímpar: o último pixel usa o último par de cor.
+    if let (Some(&luma), Some(cor)) = (resto_y.first(), pares_uv.get(pares_y.len())) {
+        let (r, g, b) = crominancia(cor);
+        resto_saida.copy_from_slice(&pixel(luma, r, g, b));
+    }
+}
+
+/// Parte de R, G e B que vem da cor (U, V). Coeficientes BT.709 em ponto fixo (× 256).
+#[inline(always)]
+fn crominancia(uv: &[u8; 2]) -> (i32, i32, i32) {
+    let u = i32::from(uv[0]) - 128;
+    let v = i32::from(uv[1]) - 128;
+    (459 * v + 128, -55 * u - 136 * v + 128, 541 * u + 128)
+}
+
+#[inline(always)]
+fn pixel(luma: u8, r: i32, g: i32, b: i32) -> [u8; 4] {
+    let c = (i32::from(luma) - 16) * 298;
+    [
+        ((c + r) >> 8).clamp(0, 255) as u8,
+        ((c + g) >> 8).clamp(0, 255) as u8,
+        ((c + b) >> 8).clamp(0, 255) as u8,
+        255,
+    ]
 }
 
 #[cfg(test)]
@@ -271,5 +324,40 @@ mod testes {
         let uv = [102, 240];
         nv12_para_rgba(&y, &uv, 2, 1, 1, &mut rgba);
         assert!(rgba[0] > 245 && rgba[1] < 10 && rgba[2] < 10, "{rgba:?}");
+    }
+
+    /// A conversão em faixas (várias threads, de dois em dois pixels) dá o mesmo que a conta
+    /// simples pixel a pixel, inclusive com largura e altura ímpares e passo maior que a largura.
+    #[test]
+    fn faixas_dao_o_mesmo_que_pixel_a_pixel() {
+        let (largura, altura, passo): (usize, usize, usize) = (1281, 723, 1344);
+        let mut semente = 12345u32;
+        let mut aleatorio = || {
+            semente = semente.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (semente >> 16) as u8
+        };
+        let y: Vec<u8> = (0..passo * altura).map(|_| aleatorio()).collect();
+        let uv: Vec<u8> = (0..passo * altura.div_ceil(2))
+            .map(|_| aleatorio())
+            .collect();
+        let mut rgba = Vec::new();
+        nv12_para_rgba(&y, &uv, passo, largura, altura, &mut rgba);
+        assert_eq!(rgba.len(), largura * altura * 4);
+        for linha in 0..altura {
+            for x in 0..largura {
+                let luma = y[linha * passo + x];
+                let u = i32::from(uv[(linha / 2) * passo + (x & !1)]) - 128;
+                let v = i32::from(uv[(linha / 2) * passo + (x & !1) + 1]) - 128;
+                let c = (i32::from(luma) - 16) * 298;
+                let esperado = [
+                    ((c + 459 * v + 128) >> 8).clamp(0, 255) as u8,
+                    ((c - 55 * u - 136 * v + 128) >> 8).clamp(0, 255) as u8,
+                    ((c + 541 * u + 128) >> 8).clamp(0, 255) as u8,
+                    255,
+                ];
+                let i = (linha * largura + x) * 4;
+                assert_eq!(rgba[i..i + 4], esperado, "pixel {x}, {linha}");
+            }
+        }
     }
 }

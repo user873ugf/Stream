@@ -151,7 +151,9 @@ impl Assistir {
         }
         if let Some(quadro) = conexao.decodificador.ultimo_quadro() {
             conexao.medidor.contar();
-            let imagem = egui::ColorImage::from_rgba_unmultiplied(
+            // Alfa sempre 255: "pré-multiplicado" dá o mesmo e é só uma cópia, sem conta por
+            // pixel (em 4K são 8,3 milhões por quadro).
+            let imagem = egui::ColorImage::from_rgba_premultiplied(
                 [quadro.largura as usize, quadro.altura as usize],
                 &quadro.rgba,
             );

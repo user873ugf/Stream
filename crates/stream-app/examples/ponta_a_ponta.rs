@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use stream_capture::{Captura, FonteId, Opcoes};
 use stream_decode::Decodificador;
-use stream_encode::Config;
+use stream_encode::{Config, Resolucao};
 use stream_net::{ConfigConexao, Encontro, Identidade, Quadro, Recepcao, Transmissao};
 
 fn main() {
@@ -45,7 +45,20 @@ fn main() {
             chave: p.chave,
         });
     });
-    let (codificador, painel) = stream_encode::codificador(Config::default(), destino);
+    // Resolução de envio: `$env:STREAM_ENVIO = "4k"` (ou 720p, 1080p, 1440p, original).
+    let resolucao = match std::env::var("STREAM_ENVIO").unwrap_or_default().as_str() {
+        "720p" => Resolucao::P720,
+        "1440p" => Resolucao::P1440,
+        "4k" | "2160p" => Resolucao::P2160,
+        "original" => Resolucao::Original,
+        _ => Resolucao::P1080,
+    };
+    println!("envio: {}", resolucao.nome());
+    let config_encoder = Config {
+        resolucao,
+        ..Config::default()
+    };
+    let (codificador, painel) = stream_encode::codificador(config_encoder, destino);
     let _captura = Captura::iniciar(
         monitor.id,
         Opcoes::default(),
@@ -113,6 +126,11 @@ fn main() {
     println!(
         "decodificador: {:?} na_placa={} {}x{} quadros={} falhas={} erro={:?}",
         dec.decodificador, dec.na_placa, dec.largura, dec.altura, dec.quadros, dec.falhas, dec.erro
+    );
+    println!(
+        "quadros/s: enviados {:.1}, decodificados {:.1}",
+        enc.quadros as f64 / segundos as f64,
+        dec.quadros as f64 / segundos as f64
     );
     if let (Some(q), Some(arquivo)) = (ultimo, arquivo) {
         let mut ppm = format!("P6\n{} {}\n255\n", q.largura, q.altura).into_bytes();

@@ -36,7 +36,8 @@
   `SERVIDOR_PADRAO` (stream-net) está vazio até existir um servidor público; a opção fica desligada.
 - `stream-decode` (mesmas regras de `unsafe` do `stream-encode`): decodificador H.264 da Microsoft (MFT
   síncrono) com DXVA num dispositivo D3D11 próprio; textura NV12 → cópia de leitura → RGBA na CPU
-  (`nv12_para_rgba`, BT.709). Começa em quadro-chave e pede outro quando perde o fio.
+  (`nv12_para_rgba`, BT.709, em faixas de linhas, uma thread por núcleo até 8: 4K a 60 quadros/s). Começa em
+  quadro-chave e pede outro quando perde o fio.
 - `stream-audio` (mesmas regras de `unsafe` do `stream-encode`): `CapturaDeSom::iniciar(FonteDeSom, destino)`
   (thread própria) entrega `PacoteDeAudio` Opus de 20 ms (`opus-pure`, Rust puro) com o momento da primeira
   amostra no mesmo relógio do vídeo (QPC em 100 ns, o `u64QPCPosition` do WASAPI; se faltar, estima pelo QPC de
