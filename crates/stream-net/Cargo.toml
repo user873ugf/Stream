@@ -13,6 +13,24 @@ repository.workspace = true
 str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 # Buffers maiores nos sockets UDP: um quadro-chave chega em centenas de pacotes de uma vez.
 socket2 = "0.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+base64 = "0.23.1"
+argon2 = "0.6.0"
+hkdf = "0.13.0"
+sha2 = "0.11.3"
+chacha20poly1305 = "0.11.0"
+getrandom = "0.4.4"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+ed25519-dalek = "3.0.0"
+k256 = { version = "0.14.0", default-features = false, features = ["schnorr", "std"] }
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+# TLS dos relays (wss://) com a criptografia do aws-lc, a mesma do certificado DTLS.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Os testes sobem um servidor de encontro de verdade no próprio PC.
+stream-signal.workspace = true

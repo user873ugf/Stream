@@ -15,13 +15,25 @@
   pretas) → encoder H.264 de hardware do Media Foundation (MFT assíncrono, thread própria). `GravadorMp4` grava
   os pacotes sem recodificar. O dispositivo D3D11 é o da captura (suporte a vídeo + proteção multithread).
 - `stream-encode` também tem `Painel::pedir_quadro_chave()` (CODECAPI_AVEncVideoForceKeyFrame).
-- `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL; o certificado usa aws-lc). Quem
-  transmite (`Transmissao`) escuta TCP na porta 47800+ só para trocar SDP (mensagens com tamanho de 4 bytes;
-  `STREAM/1`, `OK`, `ERRO`) e saber quando alguém sai; o vídeo vai por UDP com ICE + DTLS-SRTP. Cada sessão é
-  uma thread que dorme numa fila única (`Entrada`: pacotes UDP das threads de leitura, quadros, parar); um
-  socket por IP local (127.0.0.1 e o da rede), sem STUN/TURN nesta fase. `Emissor::enviar` nunca bloqueia o
-  encoder: fila cheia descarta e a sessão espera o próximo quadro-chave. Código de segurança = FNV das duas
-  impressões DTLS. Teste ponta a ponta em `crates/stream-net/tests`.
+- `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL; o certificado usa
+  aws-lc). Encontro em `encontro/`: `Convite` (16 caracteres Crockford, Argon2id → sala SHA-256 + chave da sala),
+  `cripto` (envelope XChaCha20-Poly1305 com a chave da sala; cada mensagem é JSON assinado pela `Identidade`
+  Ed25519; oferta/resposta SDP cifradas de novo com X25519 efêmero do par), `protocolo` (Pedido → NaFila → Aceito →
+  Resposta, Recusado, Saiu, Encerrada; quem assiste repete o pedido a cada 4 s) e o `Canal` da sala sobre
+  WebSocket (`ws.rs`, thread com reconexão; o prazo de leitura vai no socket do próprio WebSocket porque no Windows
+  ele não vale para cópias `try_clone`): `servidor.rs` (cliente do `stream-signal`) ou `nostr.rs` (eventos efêmeros
+  tipo 25763 com etiqueta `t` = sala, chave Nostr descartável, BIP-340 com `k256`). TLS dos relays com rustls
+  (provedor aws-lc instalado em `ws::conectar`). Quem transmite (`Transmissao`, thread `Anfitriao`) faz a oferta
+  (SendOnly) só depois de `aceitar`; quem assiste (`Recepcao`) responde. `stun.rs` adiciona candidatos server
+  reflexive (Google/Cloudflare; `ConfigConexao::usar_stun`); sem TURN. Cada sessão é uma thread que dorme numa fila
+  única (`Entrada`); um socket UDP por IP local. `Emissor::enviar` nunca bloqueia o encoder. Código de segurança =
+  FNV das duas impressões DTLS. Testes ponta a ponta em `crates/stream-net/tests` (servidor no próprio teste;
+  `internet.rs` é `#[ignore]` e usa relays reais).
+- `stream-signal`: servidor de encontro (lib + bin, tungstenite síncrono, uma thread por conexão, salas em memória,
+  limites contra abuso). Protocolo em `crates/stream-signal/PROTOCOLO.md`; mudou o protocolo, atualize o documento.
+- `stream-app`: `perfil.rs` guarda configurações (modo de encontro, servidor próprio, relays, STUN, nome), a
+  identidade (`identidade.chave`) e os conhecidos em `%APPDATA%\Stream`; `Rc<RefCell<Perfil>>` é passado às telas.
+  `SERVIDOR_PADRAO` (stream-net) está vazio até existir um servidor público; a opção fica desligada.
 - `stream-decode` (mesmas regras de `unsafe` do `stream-encode`): decodificador H.264 da Microsoft (MFT
   síncrono) com DXVA num dispositivo D3D11 próprio; textura NV12 → cópia de leitura → RGBA na CPU
   (`nv12_para_rgba`, BT.709). Começa em quadro-chave e pede outro quando perde o fio.

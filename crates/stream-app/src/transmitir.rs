@@ -1,17 +1,21 @@
 //! Tela "Transmitir": escolher o monitor ou a janela, ver a prévia ao vivo, conferir o vídeo
 //! codificado pela placa de vídeo e abrir a transmissão para os amigos assistirem.
 //!
-//! A transmissão (porta, código e quem está assistindo) continua aberta ao trocar de fonte ou
-//! de resolução: o encoder novo passa a mandar os quadros para as mesmas pessoas.
+//! A transmissão (convite, sala de espera e quem está assistindo) continua aberta ao trocar de
+//! fonte ou de resolução: o encoder novo passa a mandar os quadros para as mesmas pessoas.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use stream_capture::{Captura, ErroCaptura, Fonte, FonteId, Opcoes};
 use stream_encode::{Config, GravadorMp4, Painel, Resolucao};
-use stream_net::{Emissor, Espectador, Quadro, Transmissao};
+use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Transmissao};
+
+use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
 
 /// Duração do clipe de teste.
 const SEGUNDOS_DE_TESTE: f64 = 10.0;
@@ -23,6 +27,7 @@ pub enum Acao {
 }
 
 pub struct Transmitir {
+    perfil: Rc<RefCell<Perfil>>,
     fontes: Result<Vec<Fonte>, ErroCaptura>,
     /// Fonte em captura (guardada porque a lista pode mudar).
     atual: Option<Fonte>,
@@ -54,8 +59,9 @@ pub struct Transmitir {
 }
 
 impl Transmitir {
-    pub fn new() -> Self {
+    pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
         Self {
+            perfil,
             fontes: stream_capture::listar_fontes(),
             atual: None,
             captura: None,
@@ -489,7 +495,8 @@ impl Transmitir {
 
 impl Transmitir {
     fn abrir_transmissao(&mut self) {
-        match Transmissao::iniciar() {
+        let conexao = self.perfil.borrow().conexao();
+        match Transmissao::iniciar(conexao) {
             Ok(t) => {
                 *travar(&self.emissor) = Some(t.emissor());
                 self.transmissao = Some(t);
@@ -507,7 +514,7 @@ impl Transmitir {
         self.medidas_espectadores.clear();
     }
 
-    /// Linha "Amigos": abrir a transmissão, o código para assistir e quem está assistindo.
+    /// Linha "Amigos": abrir a transmissão, o convite, a sala de espera e quem está assistindo.
     fn area_da_transmissao(&mut self, ui: &mut egui::Ui) {
         if let Some(erro) = &self.erro_transmissao {
             ui.colored_label(ui.visuals().warn_fg_color, erro);
@@ -518,7 +525,8 @@ impl Transmitir {
                 if ui
                     .button("Abrir transmissão")
                     .on_hover_text(
-                        "Abre a porta para até 3 pessoas assistirem, com conexão direta e cifrada.",
+                        "Cria um convite para até 3 pessoas. Você aprova cada uma antes de ela \
+                         ver a sua tela; a conexão é direta e cifrada.",
                     )
                     .clicked()
                 {
@@ -530,30 +538,24 @@ impl Transmitir {
         };
 
         let mut encerrar = false;
-        let codigo_rede = transmissao.codigo_rede_local();
-        let codigo_local = transmissao.codigo_mesmo_pc();
+        let convite = transmissao.convite();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Código para assistir:");
-            match &codigo_rede {
-                Some(codigo) => {
-                    ui.strong(codigo);
-                    if ui
-                        .small_button("Copiar")
-                        .on_hover_text("Para outro PC da mesma rede.")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(codigo.clone());
-                    }
-                    ui.weak("· neste PC:");
-                }
-                None => {
-                    ui.weak("(sem rede local) neste PC:");
-                }
+            ui.label("Convite:");
+            ui.strong(egui::RichText::new(&convite).monospace().size(16.0));
+            if ui
+                .small_button("Copiar")
+                .on_hover_text("Mande para quem vai assistir (ele não mostra o seu IP).")
+                .clicked()
+            {
+                ui.ctx().copy_text(convite.clone());
             }
-            ui.strong(&codigo_local);
-            if ui.small_button("Copiar").clicked() {
-                ui.ctx().copy_text(codigo_local.clone());
-            }
+            ui.weak(format!(
+                "· {}",
+                texto_da_situacao(
+                    &transmissao.situacao_do_encontro(),
+                    &self.perfil.borrow().configuracoes.descricao_do_modo()
+                )
+            ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Encerrar transmissão").clicked() {
                     encerrar = true;
@@ -561,15 +563,51 @@ impl Transmitir {
             });
         });
 
+        // Sala de espera: quem pediu para entrar.
+        let pedidos = transmissao.pedidos();
+        let tem_lugar = transmissao.tem_lugar();
+        for pedido in &pedidos {
+            let reconhecimento = self.perfil.borrow().reconhecer(&pedido.pessoa);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("• {} quer assistir", pedido.pessoa.nome));
+                ui.monospace(&pedido.pessoa.resumo).on_hover_text(
+                    "Identidade de quem pediu. Se quiser ter certeza, peça para a pessoa ler a \
+                     identidade dela (em Configurações) e compare.",
+                );
+                let texto = texto_do_reconhecimento(&reconhecimento, &pedido.pessoa.nome);
+                if reconhecimento == Reconhecimento::NomeDeOutro {
+                    ui.colored_label(ui.visuals().warn_fg_color, texto);
+                } else {
+                    ui.weak(texto);
+                }
+                if ui
+                    .add_enabled(tem_lugar, egui::Button::new("Aceitar"))
+                    .on_disabled_hover_text(format!(
+                        "Já há {} pessoas assistindo.",
+                        stream_net::MAX_ESPECTADORES
+                    ))
+                    .clicked()
+                {
+                    transmissao.aceitar(pedido.id);
+                    self.perfil.borrow_mut().lembrar(&pedido.pessoa);
+                }
+                if ui.button("Recusar").clicked() {
+                    transmissao.recusar(pedido.id);
+                }
+            });
+        }
+
         let espectadores = transmissao.espectadores();
         self.medidas_espectadores
             .retain(|(id, _)| espectadores.iter().any(|e| e.id == *id));
-        if espectadores.is_empty() {
+        if espectadores.is_empty() && pedidos.is_empty() {
             ui.weak(format!(
-                "Ninguém assistindo ainda (até {}). Em quem vai assistir: Assistir → digite o código.",
+                "Ninguém assistindo ainda (até {}). Em quem vai assistir: Assistir → cole o \
+                 convite → você aprova aqui.",
                 stream_net::MAX_ESPECTADORES
             ));
         }
+        let mut remover = None;
         for espectador in &espectadores {
             let taxa = match self
                 .medidas_espectadores
@@ -588,7 +626,19 @@ impl Transmitir {
                 }
             };
             taxa.atualizar(espectador.quadros, espectador.bytes);
-            ui.label(texto_do_espectador(espectador, taxa));
+            ui.horizontal(|ui| {
+                ui.label(texto_do_espectador(espectador, taxa))
+                    .on_hover_text(
+                        "O código de segurança tem que ser igual ao que aparece para quem \
+                         assiste. Se for diferente, alguém pode estar no meio da conexão.",
+                    );
+                if ui.small_button("Remover").clicked() {
+                    remover = Some(espectador.id);
+                }
+            });
+        }
+        if let Some(id) = remover {
+            transmissao.remover(id);
         }
         if encerrar {
             self.encerrar_transmissao();
@@ -596,9 +646,31 @@ impl Transmitir {
     }
 }
 
+/// "conectado (descentralizado, 3 de 4 relays)", "servidor fora do ar: ..."
+pub fn texto_da_situacao(situacao: &SituacaoEncontro, modo: &str) -> String {
+    if situacao.conectados > 0 {
+        if situacao.total > 1 {
+            format!(
+                "{modo}: {} de {} relays conectados",
+                situacao.conectados, situacao.total
+            )
+        } else {
+            format!("{modo}: conectado")
+        }
+    } else if let Some(erro) = &situacao.erro {
+        format!("{modo}: sem conexão ({erro})")
+    } else {
+        format!("{modo}: conectando…")
+    }
+}
+
 fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
+    let quem = format!(
+        "• {} ({})",
+        espectador.pessoa.nome, espectador.pessoa.resumo
+    );
     if !espectador.conectado {
-        return format!("• {} · conectando…", espectador.endereco.ip());
+        return format!("{quem} · abrindo a conexão direta…");
     }
     let codigo = espectador
         .codigo_seguranca
@@ -606,8 +678,7 @@ fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
         .map(|c| format!(" · código de segurança {c}"))
         .unwrap_or_default();
     format!(
-        "• {} · assistindo, conexão direta e cifrada{codigo} · {:.0} quadros/s · {}",
-        espectador.endereco.ip(),
+        "{quem} · assistindo, conexão direta e cifrada{codigo} · {:.0} quadros/s · {}",
         taxa.quadros_por_segundo,
         megabits(taxa.bits_por_segundo)
     )
