@@ -16,6 +16,8 @@ path = "src/main.rs"
 stream-core.workspace = true
 stream-capture.workspace = true
 stream-encode.workspace = true
+stream-decode.workspace = true
+stream-net.workspace = true
 eframe.workspace = true
 raw-window-handle = "0.6"
 
