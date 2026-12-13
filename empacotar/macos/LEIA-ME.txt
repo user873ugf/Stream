@@ -1,0 +1,37 @@
+STREAM PARA MAC
+===============
+
+Instalar
+--------
+Arraste o Stream para a pasta Aplicativos (o atalho ao lado).
+
+Abrir pela primeira vez
+-----------------------
+O Stream não é assinado pela Apple, então o macOS avisa que "não pode verificar" o app.
+Para abrir mesmo assim:
+
+1. Abra o Stream uma vez (vai aparecer o aviso; clique em "OK" ou "Concluído").
+2. Abra Ajustes do Sistema > Privacidade e Segurança.
+3. Role até o fim: aparece "O Stream foi bloqueado...". Clique em "Abrir Mesmo Assim"
+   e confirme com a sua senha.
+
+(No macOS 14 ou anterior também dá para clicar com o botão direito no Stream,
+escolher "Abrir" e confirmar.)
+
+Se nada disso aparecer, no Terminal:
+
+    xattr -dr com.apple.quarantine /Applications/Stream.app
+
+Permissão de gravação de tela
+-----------------------------
+Na primeira transmissão o macOS pede para o Stream gravar a tela (e o som).
+Abra Ajustes do Sistema > Privacidade e Segurança > Gravação de Tela
+(ou "Gravação de Tela e Áudio do Sistema"), ligue o Stream e abra o Stream de novo.
+
+A cada versão nova do Stream o macOS pode pedir essa permissão outra vez: desligue
+e ligue o Stream nessa lista.
+
+Requisitos
+----------
+macOS 13 (Ventura) ou mais novo. Funciona em Mac com Apple Silicon (M1 em diante)
+e em Mac com Intel.

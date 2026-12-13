@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Stream</string>
+    <key>CFBundleDisplayName</key>
+    <string>Stream</string>
+    <key>CFBundleIdentifier</key>
+    <string>app.stream.desktop</string>
+    <key>CFBundleExecutable</key>
+    <string>stream</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>VERSAO</string>
+    <key>CFBundleVersion</key>
+    <string>VERSAO</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>pt-BR</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.social-networking</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>O Stream precisa ver a tela para transmiti-la aos seus amigos.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>O Stream transmite o som do Mac ou de um aplicativo junto com a imagem.</string>
+</dict>
+</plist>
