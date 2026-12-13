@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/stream-core", "crates/stream-capture", "crates/stream-encode", "crates/stream-app"]
+members = ["crates/stream-core", "crates/stream-capture", "crates/stream-encode", "crates/stream-net", "crates/stream-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ repository = "https://github.com/user873ugf/Stream"
 stream-core = { path = "crates/stream-core" }
 stream-capture = { path = "crates/stream-capture" }
 stream-encode = { path = "crates/stream-encode" }
+stream-net = { path = "crates/stream-net" }
 eframe = "0.38"
 
 [workspace.lints.rust]
