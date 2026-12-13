@@ -4124,11 +4124,14 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "stream-capture",
  "stream-core",
  "stream-decode",
  "stream-encode",
  "stream-net",
+ "stream-signal",
 ]
 
 [[package]]

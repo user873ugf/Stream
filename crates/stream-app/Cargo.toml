@@ -20,6 +20,12 @@ stream-decode.workspace = true
 stream-net.workspace = true
 eframe.workspace = true
 raw-window-handle = "0.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# O exemplo ponta_a_ponta sobe um servidor de encontro no próprio PC.
+stream-signal.workspace = true

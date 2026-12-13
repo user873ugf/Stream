@@ -1,17 +1,25 @@
 //! Tela inicial: as duas ações do app, Transmitir e Assistir.
 //!
-//! Transmitir abre a escolha da fonte, a prévia ao vivo e a transmissão; Assistir conecta
-//! numa transmissão pelo código dela. (O convite por link chega na fase 4.)
+//! Transmitir abre a escolha da fonte, a prévia ao vivo e a transmissão; Assistir entra numa
+//! transmissão pelo convite. Configurações escolhe o modo de encontro e mostra a identidade.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use stream_core::{VERSION, resumo_do_sistema};
 
 use crate::assistir::Assistir;
+use crate::configuracoes::Configuracoes;
+use crate::perfil::Perfil;
 use crate::transmitir::{self, Transmitir};
 
 pub struct TelaInicial {
     sistema: String,
+    perfil: Rc<RefCell<Perfil>>,
+    /// Aberta quando o usuário clica em Configurações.
+    configuracoes: Option<Configuracoes>,
     /// Aberta quando o usuário clica em Transmitir.
     transmitir: Option<Transmitir>,
     /// Aberta quando o usuário clica em Assistir.
@@ -24,6 +32,8 @@ impl TelaInicial {
         esconder_janela_da_captura(cc);
         Self {
             sistema: resumo_do_sistema(),
+            perfil: Rc::new(RefCell::new(Perfil::carregar())),
+            configuracoes: None,
             transmitir: None,
             assistir: None,
         }
@@ -51,6 +61,13 @@ impl eframe::App for TelaInicial {
             }
             return;
         }
+        if let Some(tela) = &mut self.configuracoes {
+            match tela.ui(ui) {
+                transmitir::Acao::Nenhuma => {}
+                transmitir::Acao::Voltar => self.configuracoes = None,
+            }
+            return;
+        }
         if let Some(tela) = &mut self.assistir {
             match tela.ui(ui) {
                 transmitir::Acao::Nenhuma => {}
@@ -71,16 +88,32 @@ impl eframe::App for TelaInicial {
                     .add_sized(tamanho, egui::Button::new("Transmitir"))
                     .clicked()
                 {
-                    self.transmitir = Some(Transmitir::new());
+                    self.transmitir = Some(Transmitir::new(Rc::clone(&self.perfil)));
                 }
                 ui.add_space(8.0);
                 if ui
                     .add_sized(tamanho, egui::Button::new("Assistir"))
-                    .on_hover_text("Conectar numa transmissão com o código dela.")
+                    .on_hover_text("Entrar numa transmissão com o convite dela.")
                     .clicked()
                 {
-                    self.assistir = Some(Assistir::new());
+                    self.assistir = Some(Assistir::new(Rc::clone(&self.perfil)));
                 }
+                ui.add_space(8.0);
+                if ui
+                    .add_sized(tamanho, egui::Button::new("Configurações"))
+                    .on_hover_text("Seu nome, sua identidade e o modo de encontro.")
+                    .clicked()
+                {
+                    self.configuracoes = Some(Configuracoes::new(Rc::clone(&self.perfil)));
+                }
+                ui.add_space(14.0);
+                let perfil = self.perfil.borrow();
+                ui.weak(format!(
+                    "Você: {} · identidade {} · encontro: {}",
+                    perfil.configuracoes.nome,
+                    perfil.identidade.resumo(),
+                    perfil.configuracoes.descricao_do_modo()
+                ));
             });
 
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {

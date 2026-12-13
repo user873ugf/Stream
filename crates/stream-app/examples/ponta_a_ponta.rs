@@ -1,5 +1,6 @@
 //! Teste de desenvolvimento, sem interface: captura o monitor principal, codifica na placa,
-//! transmite por WebRTC para uma recepção no mesmo PC, decodifica e mostra os números.
+//! transmite por WebRTC para uma recepção no mesmo PC (encontrando-se por um servidor de
+//! encontro aberto aqui mesmo, com convite e aprovação), decodifica e mostra os números.
 //!
 //! ```powershell
 //! cargo run --example ponta_a_ponta -- 8 C:\caminho\quadro.ppm
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 use stream_capture::{Captura, FonteId, Opcoes};
 use stream_decode::Decodificador;
 use stream_encode::Config;
-use stream_net::{Quadro, Recepcao, Transmissao};
+use stream_net::{ConfigConexao, Encontro, Identidade, Quadro, Recepcao, Transmissao};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -26,7 +27,16 @@ fn main() {
         .expect("um monitor");
     println!("fonte: {}", monitor.nome);
 
-    let transmissao = Transmissao::iniciar().expect("abrir transmissão");
+    let servidor = stream_signal::Servidor::iniciar("127.0.0.1:0").expect("servidor de encontro");
+    let config = |nome: &str| ConfigConexao {
+        encontro: Encontro::Servidor {
+            endereco: servidor.endereco().to_string(),
+        },
+        identidade: Identidade::nova(),
+        nome: nome.into(),
+        usar_stun: false,
+    };
+    let transmissao = Transmissao::iniciar(config("Quem transmite")).expect("abrir transmissão");
     let emissor = transmissao.emissor();
     let destino = Box::new(move |p: &stream_encode::Pacote| {
         emissor.enviar(&Quadro {
@@ -47,10 +57,26 @@ fn main() {
     let decodificador = Arc::new(Decodificador::novo(Arc::new(|| {})));
     let d = Arc::clone(&decodificador);
     let recepcao = Recepcao::conectar(
-        &transmissao.codigo_mesmo_pc(),
+        &transmissao.convite(),
+        config("Quem assiste"),
         Box::new(move |q| d.enviar(q.dados)),
     )
     .expect("conectar");
+    // Aprova o pedido assim que ele chegar à sala de espera.
+    let espera = Instant::now();
+    while transmissao.pedidos().is_empty() && espera.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pedido = transmissao
+        .pedidos()
+        .first()
+        .cloned()
+        .expect("pedido de entrada");
+    println!(
+        "aceitando {} ({})",
+        pedido.pessoa.nome, pedido.pessoa.resumo
+    );
+    transmissao.aceitar(pedido.id);
 
     let inicio = Instant::now();
     let mut ultimo = None;
@@ -77,7 +103,7 @@ fn main() {
     for e in transmissao.espectadores() {
         println!(
             "espectador {}: conectado={} codigo={:?} enviados={} bytes={}",
-            e.endereco, e.conectado, e.codigo_seguranca, e.quadros, e.bytes
+            e.pessoa.nome, e.conectado, e.codigo_seguranca, e.quadros, e.bytes
         );
     }
     println!(

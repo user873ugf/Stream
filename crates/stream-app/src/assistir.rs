@@ -1,17 +1,21 @@
-//! Tela "Assistir": digitar o código de uma transmissão, conectar direto no PC de quem
-//! transmite e ver a tela dele.
+//! Tela "Assistir": colar o convite de uma transmissão, esperar quem transmite aprovar,
+//! conectar direto no PC dele e ver a tela.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
 use stream_decode::Decodificador;
-use stream_net::{FaseRecepcao, PORTA_PADRAO, Recepcao};
+use stream_net::{FaseRecepcao, Recepcao};
 
-use crate::transmitir::{Acao, MedidaDeTaxa, Medidor, megabits};
+use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
+use crate::transmitir::{Acao, MedidaDeTaxa, Medidor, megabits, texto_da_situacao};
 
 pub struct Assistir {
-    codigo: String,
+    perfil: Rc<RefCell<Perfil>>,
+    convite: String,
     conexao: Option<Conexao>,
     /// Erro ao conectar ou motivo do fim da última conexão.
     aviso: Option<String>,
@@ -26,12 +30,15 @@ struct Conexao {
     imagem: Option<egui::TextureHandle>,
     medidor: Medidor,
     taxa: MedidaDeTaxa,
+    /// Quem transmite já foi guardado nas pessoas conhecidas.
+    lembrado: bool,
 }
 
 impl Assistir {
-    pub fn new() -> Self {
+    pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
         Self {
-            codigo: format!("127.0.0.1:{PORTA_PADRAO}"),
+            perfil,
+            convite: String::new(),
             conexao: None,
             aviso: None,
             tela_cheia: false,
@@ -45,7 +52,8 @@ impl Assistir {
             ctx_decodificador.request_repaint();
         })));
         let d = Arc::clone(&decodificador);
-        match Recepcao::conectar(&self.codigo, Box::new(move |q| d.enviar(q.dados))) {
+        let conexao = self.perfil.borrow().conexao();
+        match Recepcao::conectar(&self.convite, conexao, Box::new(move |q| d.enviar(q.dados))) {
             Ok(recepcao) => {
                 self.aviso = None;
                 self.conexao = Some(Conexao {
@@ -54,6 +62,7 @@ impl Assistir {
                     imagem: None,
                     medidor: Medidor::default(),
                     taxa: MedidaDeTaxa::default(),
+                    lembrado: false,
                 });
             }
             Err(e) => self.aviso = Some(primeira_maiuscula(&e.to_string())),
@@ -129,6 +138,14 @@ impl Assistir {
         }
         let estado = conexao.recepcao.estado();
         conexao.taxa.atualizar(estado.quadros, estado.bytes);
+        // Conectou: lembra quem transmite para reconhecer da próxima vez.
+        if estado.fase == FaseRecepcao::Conectada
+            && !conexao.lembrado
+            && let Some(anfitriao) = &estado.anfitriao
+        {
+            conexao.lembrado = true;
+            self.perfil.borrow_mut().lembrar(anfitriao);
+        }
         if let FaseRecepcao::Encerrada(motivo) = estado.fase {
             self.aviso = Some(format!("Conexão encerrada: {motivo}."));
             self.sair();
@@ -143,13 +160,14 @@ impl Assistir {
                 acao = Acao::Voltar;
             }
             ui.add_space(8.0);
-            ui.label("Código da transmissão:");
+            ui.label("Convite:");
             let conectado = self.conexao.is_some();
             let campo = ui.add_enabled(
                 !conectado,
-                egui::TextEdit::singleline(&mut self.codigo)
+                egui::TextEdit::singleline(&mut self.convite)
                     .desired_width(190.0)
-                    .hint_text(format!("ex.: 192.168.0.10:{PORTA_PADRAO}")),
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("ex.: k7m2-q9xa-4rtz-p8wd"),
             );
             let enter = campo.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if conectado {
@@ -175,23 +193,55 @@ impl Assistir {
         if let Some(aviso) = &self.aviso {
             ui.colored_label(ui.visuals().warn_fg_color, aviso);
         }
+        let modo = self.perfil.borrow().configuracoes.descricao_do_modo();
         let Some(conexao) = &self.conexao else {
             if self.aviso.is_none() {
-                ui.weak(
-                    "Peça o código a quem está transmitindo (aparece na tela Transmitir) e \
-                     clique em Conectar. No mesmo PC, use o código 127.0.0.1.",
-                );
+                ui.weak(format!(
+                    "Peça o convite a quem está transmitindo (aparece na tela Transmitir), cole \
+                     aqui e clique em Conectar. Modo de encontro: {modo} (os dois precisam usar \
+                     o mesmo; mude em Configurações)."
+                ));
             }
             return;
         };
         let estado = conexao.recepcao.estado();
+        let quem = estado.anfitriao.as_ref().map(|p| {
+            let reconhecimento = self.perfil.borrow().reconhecer(p);
+            (
+                format!("{} (identidade {})", p.nome, p.resumo),
+                texto_do_reconhecimento(&reconhecimento, &p.nome),
+                reconhecimento == Reconhecimento::NomeDeOutro,
+            )
+        });
         match estado.fase {
-            FaseRecepcao::Conectando => {
-                ui.weak(format!("Conectando a {}…", estado.endereco));
+            FaseRecepcao::Procurando => {
+                ui.weak(format!(
+                    "Procurando a transmissão… ({})",
+                    texto_da_situacao(&estado.encontro, &modo)
+                ));
+            }
+            FaseRecepcao::Esperando | FaseRecepcao::Conectando => {
+                let (quem, reconhecimento, alerta) = quem.unwrap_or_default();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if estado.fase == FaseRecepcao::Esperando {
+                        format!("Na sala de espera: esperando {quem} aprovar")
+                    } else {
+                        format!("Aprovado por {quem}. Abrindo a conexão direta…")
+                    });
+                    if alerta {
+                        ui.colored_label(ui.visuals().warn_fg_color, reconhecimento);
+                    } else {
+                        ui.weak(format!("· {reconhecimento}"));
+                    }
+                });
             }
             FaseRecepcao::Conectada | FaseRecepcao::Encerrada(_) => {
                 let decodificador = conexao.decodificador.estado();
-                let mut partes = vec!["Conexão direta e cifrada (DTLS-SRTP)".to_string()];
+                let mut partes = Vec::new();
+                if let Some((quem, _, _)) = &quem {
+                    partes.push(format!("Transmissão de {quem}"));
+                }
+                partes.push("conexão direta e cifrada (DTLS-SRTP)".to_string());
                 if let Some(codigo) = &estado.codigo_seguranca {
                     partes.push(format!("código de segurança {codigo}"));
                 }
@@ -213,6 +263,9 @@ impl Assistir {
                         "O código de segurança tem que ser igual ao que aparece para quem \
                          transmite. Se for diferente, alguém pode estar no meio da conexão.",
                     );
+                if let Some((_, reconhecimento, true)) = &quem {
+                    ui.colored_label(ui.visuals().warn_fg_color, reconhecimento);
+                }
                 if let Some(erro) = &decodificador.erro {
                     ui.colored_label(
                         ui.visuals().warn_fg_color,
@@ -226,10 +279,9 @@ impl Assistir {
     fn video(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let textura = self.conexao.as_ref().and_then(|c| c.imagem.as_ref());
         let Some(textura) = textura else {
-            let texto = match &self.conexao {
-                Some(c) if c.recepcao.estado().fase == FaseRecepcao::Conectada => {
-                    "Conectado. Esperando a primeira imagem…"
-                }
+            let texto = match self.conexao.as_ref().map(|c| c.recepcao.estado().fase) {
+                Some(FaseRecepcao::Conectada) => "Conectado. Esperando a primeira imagem…",
+                Some(FaseRecepcao::Esperando) => "Esperando quem transmite aprovar a sua entrada…",
                 Some(_) => "Conectando…",
                 None => "",
             };
