@@ -206,7 +206,7 @@ pub fn aplicar_no_egui(ctx: &egui::Context, visual: &Visual) {
     v.warn_fg_color = visual.alerta();
     v.error_fg_color = visual.vivo();
     v.hyperlink_color = visual.texto();
-    v.selection.bg_fill = cor(visual.botao().misturar(Cor::rgb(0x4d, 0x8d, 0xff), 0.55));
+    v.selection.bg_fill = cor(visual.botao().misturar(visual.e.text.cor, 0.35));
     v.selection.stroke = traco(visual.texto());
     v.slider_trailing_fill = true;
     for (w, fundo) in [

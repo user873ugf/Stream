@@ -109,15 +109,17 @@ impl Prancheta {
         }
     }
 
-    /// A barra vertical. `limpar_tudo`: quem transmite limpa os traços de todos.
+    /// A barra vertical, para caber em `altura`. `limpar_tudo`: quem transmite limpa os traços de todos.
     pub fn barra(
         &mut self,
         ui: &mut egui::Ui,
         permissao: Permissao,
         limpar_tudo: bool,
+        altura: f32,
     ) -> Vec<Comando> {
         let mut comandos = Vec::new();
-        let lado = vec2(32.0, 32.0);
+        // Em janela baixa os botões encolhem, para a barra caber inteira.
+        let lado = vec2(32.0, ((altura - 34.0) / 14.0 - 2.0).clamp(22.0, 32.0));
         ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
         for (ferramenta, icone, nome) in FERRAMENTAS {
             let pode = permissao == Permissao::Desenhar || ferramenta == Ferramenta::Apontar;

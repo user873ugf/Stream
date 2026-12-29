@@ -501,7 +501,11 @@ fn estado(
                     None,
                 ));
             } else {
-                linhas.push((Icone::Alerta, t(T::ImagemParada).into(), Some(v.alerta())));
+                let texto = match &motor.perdida {
+                    Some(nome) => tf(T::FonteFechou, &[("nome", nome)]),
+                    None => t(T::ImagemParada).into(),
+                };
+                linhas.push((Icone::Alerta, texto, Some(v.alerta())));
             }
             linhas.push(if motor.som.is_some() {
                 (Icone::Som, t(T::ComSom).into(), None)

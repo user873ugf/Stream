@@ -5232,6 +5232,7 @@ dependencies = [
  "ttf-parser",
  "wayland-client",
  "windows-dpapi",
+ "winit",
  "zbus 5.19.0",
 ]
 

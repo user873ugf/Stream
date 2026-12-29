@@ -78,6 +78,12 @@ impl X {
             .unwrap_or_default()
     }
 
+    fn existe(&self, janela: Window) -> bool {
+        self.conexao
+            .get_window_attributes(janela)
+            .is_ok_and(|c| c.reply().is_ok())
+    }
+
     fn titulo(&self, janela: Window) -> String {
         let utf8 = self.atomo("UTF8_STRING").unwrap_or(0);
         let titulo = self
@@ -201,6 +207,34 @@ fn escolher_icone(valores: &[u32]) -> Option<Icone> {
     })
 }
 
+/// Confere se a janela capturada ainda existe: quando ela fecha, o `ximagesrc` não avisa e só
+/// repete a última imagem.
+pub struct Vigia {
+    x: X,
+    janela: Window,
+    ultima: std::time::Instant,
+    fechou: bool,
+}
+
+impl Vigia {
+    pub fn nova(janela: isize) -> Option<Self> {
+        Some(Self {
+            x: X::abrir().ok()?,
+            janela: janela as Window,
+            ultima: std::time::Instant::now(),
+            fechou: false,
+        })
+    }
+
+    pub fn fechou(&mut self) -> bool {
+        if !self.fechou && self.ultima.elapsed() >= std::time::Duration::from_millis(300) {
+            self.ultima = std::time::Instant::now();
+            self.fechou = !self.x.existe(self.janela);
+        }
+        self.fechou
+    }
+}
+
 /// O `ximagesrc` que captura a fonte.
 pub fn fonte(fonte: FonteId, opcoes: Opcoes) -> Result<gst::Element, ErroCaptura> {
     let elemento = gst::ElementFactory::make("ximagesrc")
@@ -224,13 +258,7 @@ pub fn fonte(fonte: FonteId, opcoes: Opcoes) -> Result<gst::Element, ErroCaptura
         }
         FonteId::Janela(id) => {
             let x = X::abrir()?;
-            let existe = x
-                .conexao
-                .get_window_attributes(id as Window)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some();
-            if !existe {
+            if !x.existe(id as Window) {
                 return Err(ErroCaptura::FonteIndisponivel);
             }
             elemento.set_property_from_str("xid", &id.to_string());

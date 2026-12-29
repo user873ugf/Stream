@@ -61,7 +61,7 @@ pub fn parte(ui: &mut Ui, area: Rect, parte: Parte, v: &Rc<Visual>) {
                 let mut fundo = v.e.window.clone();
                 fundo.borda.raio = 8.0;
                 caixa(ui.painter(), lugar, &fundo, v);
-                barra(ui, lugar, v);
+                barra(ui, lugar, v, true);
             }
             Parte::Home | Parte::Icon => {
                 let mut pequeno = Visual::novo(&stream_tema::Folha::default(), Tela::Start, None);
@@ -73,14 +73,24 @@ pub fn parte(ui: &mut Ui, area: Rect, parte: Parte, v: &Rc<Visual>) {
                     crate::app::tela_inicial(&mut dentro, area.expand(16.0));
                 });
             }
-            Parte::Heading | Parte::Text | Parte::Button => {
+            Parte::Button => {
+                caixa(ui.painter(), dentro, &v.e.panel, v);
+                let mut linha = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("botoes")
+                        .max_rect(dentro.shrink(16.0))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                c::botao(&mut linha, t(T::CopiarConvite));
+                c::Botao::novo(t(T::Conectar))
+                    .cara(Cara::Primario)
+                    .mostrar(&mut linha);
+            }
+            Parte::Heading | Parte::Text => {
                 caixa(ui.painter(), dentro, &v.e.panel, v);
                 let mut dentro = filho(ui, "texto", dentro.shrink(12.0));
                 c::titulo(&mut dentro, t(T::AbaPerfil));
                 c::apoio(&mut dentro, t(T::SeuNomeExplica));
-                if parte == Parte::Button {
-                    c::botao(&mut dentro, t(T::CopiarConvite));
-                }
             }
         }
     });
@@ -143,7 +153,7 @@ fn coluna(ui: &Ui, area: Rect, v: &Visual, itens: &[(String, Icone)]) {
     }
 }
 
-fn barra(ui: &Ui, area: Rect, v: &Visual) {
+fn barra(ui: &Ui, area: Rect, v: &Visual, ao_vivo: bool) {
     let c = cor(v.e.titlebar.cor);
     for (i, icone) in [Icone::Fechar, Icone::Retangulo, Icone::Minimizar]
         .into_iter()
@@ -158,6 +168,9 @@ fn barra(ui: &Ui, area: Rect, v: &Visual) {
             icone,
             c,
         );
+    }
+    if !ao_vivo {
+        return;
     }
     let mut x = area.left() + 14.0;
     if v.e.icon.aparece(OndeIcone::Barra) {
@@ -192,7 +205,7 @@ pub fn janela(ui: &mut Ui, area: Rect, tela: Tela, v: &Rc<Visual>) {
     visual::com(Rc::clone(v), || {
         caixa(ui.painter(), area, &v.e.window, v);
         let topo = area.with_max_y(area.top() + 32.0);
-        barra(ui, topo, v);
+        barra(ui, topo, v, tela != Tela::Start);
         let dentro = area.with_min_y(topo.bottom());
         match tela {
             Tela::Start => {

@@ -21,6 +21,18 @@ use crate::visual::componentes::{self as c, Botao, Cara};
 use crate::visual::icones::Icone;
 use crate::visual::{self, Imagem, Visual, atual, caixa, cor};
 
+const EXEMPLO_DE_BOTOES: &str = "change copy-invite {
+  text: \"Convidar\";
+  icon: estrela;
+  place: left;
+  order: 1;
+}
+
+create tela-toda {
+  action: fullscreen;
+  text: \"Tela toda\";
+}";
+
 /// Passos que dá para desfazer.
 const HISTORICO: usize = 50;
 
@@ -384,6 +396,9 @@ impl Editor {
                 .clicked()
             {
                 self.aba = aba;
+                if aba == Aba::Botoes && !matches!(self.tela, Tela::Broadcast | Tela::Watch) {
+                    self.tela = Tela::Broadcast;
+                }
                 self.ultimo = None;
             }
         }
@@ -560,6 +575,7 @@ impl Editor {
 
     fn temas(&mut self, ui: &mut Ui) {
         let mut novo = None;
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for p in Pronto::TODOS {
                 let aberto = Aberto::pronto(p);
@@ -632,11 +648,9 @@ impl Editor {
         let v = atual();
         ui.add(
             egui::Label::new(
-                egui::RichText::new(
-                    "change copy-invite {\n  text: \"Convidar\";\n  icon: estrela;\n  place: left;\n  order: 1;\n}\n\ncreate tela-toda {\n  action: fullscreen;\n  text: \"Tela toda\";\n}",
-                )
-                .monospace()
-                .color(v.apagado()),
+                egui::RichText::new(EXEMPLO_DE_BOTOES)
+                    .monospace()
+                    .color(v.apagado()),
             )
             .selectable(true),
         );
@@ -661,8 +675,9 @@ impl Editor {
             Aba::Organizacao => Parte::Home,
             Aba::Temas | Aba::Estilo | Aba::Botoes => Parte::Button,
         };
+        let uma_parte = !matches!(self.aba, Aba::Temas | Aba::Estilo | Aba::Botoes);
         let largura = ui.available_width();
-        if ui.available_height() > 420.0 {
+        if uma_parte && ui.available_height() > 420.0 {
             c::texto(
                 ui,
                 &format!("{} {}", t(T::SoOQueMuda), t(nome_da_parte(parte))),
@@ -821,4 +836,16 @@ pub fn escolher_cor(ui: &mut Ui, nome: &str, agora: Cor, transparencia: bool) ->
 fn atras(ui: &Ui, area: Rect) {
     ui.painter()
         .rect_filled(area, 12, Color32::from_rgb(0x16, 0x16, 0x18));
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn o_exemplo_de_botoes_funciona() {
+        let (botoes, erros) = Botoes::ler(EXEMPLO_DE_BOTOES);
+        assert_eq!(erros, []);
+        assert_eq!((botoes.mudados.len(), botoes.criados.len()), (1, 1));
+    }
 }

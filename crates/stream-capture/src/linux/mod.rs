@@ -145,6 +145,8 @@ pub struct CapturaSistema {
     abrindo: Option<JoinHandle<()>>,
     /// Sessão do portal: a captura vale enquanto ela existir.
     portal: Arc<Mutex<Option<portal::Sessao>>>,
+    /// Só na captura de uma janela do X11.
+    vigia: Mutex<Option<x11::Vigia>>,
 }
 
 impl CapturaSistema {
@@ -210,6 +212,7 @@ impl CapturaSistema {
                 pipeline,
                 abrindo: Some(abrindo),
                 portal: portal_sessao,
+                vigia: Mutex::new(None),
             });
         }
 
@@ -228,6 +231,10 @@ impl CapturaSistema {
             pipeline,
             abrindo: None,
             portal: portal_sessao,
+            vigia: Mutex::new(match fonte {
+                FonteId::Janela(janela) => x11::Vigia::nova(janela),
+                FonteId::Monitor(_) => None,
+            }),
         })
     }
 
@@ -260,6 +267,9 @@ impl CapturaSistema {
                     _ => {}
                 }
             }
+        }
+        if travar(&self.vigia).as_mut().is_some_and(x11::Vigia::fechou) {
+            *travar(&self.compartilhado.erro) = Some(ErroCaptura::FonteIndisponivel);
         }
         travar(&self.compartilhado.erro).clone()
     }

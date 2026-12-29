@@ -771,7 +771,7 @@ fn previa_dos_overlays(ui: &mut Ui, o: &crate::perfil::Overlays) {
     let v = atual();
     let largura = ui.available_width().min(560.0);
     let (area, _) = ui.allocate_exact_size(vec2(largura, largura * 0.42), Sense::hover());
-    let p = ui.painter().with_clip_rect(area);
+    let mut p = ui.painter().with_clip_rect(area);
     p.rect_filled(area, 12, Color32::from_rgb(0x2c, 0x3e, 0x50));
     p.rect_filled(
         Rect::from_min_max(pos2(area.left(), area.center().y + 20.0), area.max),
@@ -780,7 +780,7 @@ fn previa_dos_overlays(ui: &mut Ui, o: &crate::perfil::Overlays) {
     );
     p.rect_stroke(area, 12, Stroke::new(1.0, v.linha()), StrokeKind::Inside);
     if !o.ligados {
-        return;
+        p.set_opacity(0.45);
     }
     let mut usados: Vec<(Canto, f32)> = Vec::new();
     for qual in Qual::TODOS {

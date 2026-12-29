@@ -822,7 +822,12 @@ impl Transmitir {
                                     .inner_margin(5)
                                     .show(ui, |ui| {
                                         botao_de_interacao(ui, sala);
-                                        self.prancheta.barra(ui, Permissao::Desenhar, true)
+                                        self.prancheta.barra(
+                                            ui,
+                                            Permissao::Desenhar,
+                                            true,
+                                            area.height() - 56.0,
+                                        )
                                     })
                                     .inner
                             })

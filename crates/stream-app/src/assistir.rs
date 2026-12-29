@@ -887,7 +887,8 @@ impl Assistir {
                 .corner_radius(12)
                 .inner_margin(5)
                 .show(&mut filho, |ui| {
-                    self.prancheta.barra(ui, estado.permissao, false)
+                    self.prancheta
+                        .barra(ui, estado.permissao, false, area.height() - 10.0)
                 })
                 .inner;
             let quadro = conexao.quadro.load(Ordering::Relaxed);

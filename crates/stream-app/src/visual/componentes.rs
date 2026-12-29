@@ -389,6 +389,7 @@ pub fn linha<R>(
     }
     let saida = ui
         .horizontal(|ui| {
+            ui.set_min_height(34.0);
             ui.allocate_ui_with_layout(
                 vec2(largura * 0.52, 0.0),
                 egui::Layout::top_down(Align::Min),

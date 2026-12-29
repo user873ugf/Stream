@@ -49,6 +49,20 @@ impl TemaEmUso {
     }
 }
 
+/// No X11, o winit recebe os erros de todas as conexões do programa e fecha o app por eles. Os da
+/// captura (a janela transmitida fechou, por exemplo) não são dele.
+#[cfg(target_os = "linux")]
+fn so_erros_da_janela(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    let Ok(RawDisplayHandle::Xlib(x)) = cc.display_handle().map(|d| d.as_raw()) else {
+        return;
+    };
+    let nossa = x.display.map_or(0, |d| d.as_ptr() as usize);
+    winit::platform::x11::register_xlib_error_hook(Box::new(move |conexao, _| {
+        conexao as usize != nossa
+    }));
+}
+
 pub struct App {
     perfil: Rc<RefCell<Perfil>>,
     tema: TemaEmUso,
@@ -92,6 +106,8 @@ impl App {
                 .unwrap_or_else(|| Aberto::pronto(stream_tema::Pronto::Escuro))
         };
         let (janela, wayland) = janela_nativa(cc);
+        #[cfg(target_os = "linux")]
+        so_erros_da_janela(cc);
         Self {
             tema: TemaEmUso::novo(tema),
             tema_de_socorro: tema_padrao,
