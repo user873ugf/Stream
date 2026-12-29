@@ -136,6 +136,18 @@ impl Folha {
         true
     }
 
+    /// Tira o que vale só para uma tela; ela volta a seguir o geral. `true` se havia algo.
+    pub fn limpar_tela(&mut self, tela: Tela) -> bool {
+        let antes = self.regras.len();
+        self.regras.retain(|s, _| s.tela != Some(tela));
+        self.regras.len() != antes
+    }
+
+    /// Esta tela tem algo só dela?
+    pub fn tem_da_tela(&self, tela: Tela) -> bool {
+        self.regras.keys().any(|s| s.tela == Some(tela))
+    }
+
     /// Valor numa tela: o dela, ou o geral.
     pub fn valor(&self, tela: Option<Tela>, parte: Parte, propriedade: &str) -> Option<&str> {
         let em = |tela| {

@@ -1,1116 +1,1366 @@
-//! Tela "Transmitir": escolher o monitor ou a janela, ver a prévia ao vivo, conferir o vídeo
-//! codificado pela placa de vídeo, escolher o som (um aplicativo só ou o PC inteiro) e abrir a
-//! transmissão para os amigos assistirem.
+//! Tela Transmitir: a lista do que mostrar, a imagem, as opções e as pessoas.
 //!
-//! A transmissão (convite, sala de espera e quem está assistindo) continua aberta ao trocar de
-//! fonte ou de resolução: o encoder novo passa a mandar os quadros para as mesmas pessoas.
+//! Só desenha e repassa cliques; quem trabalha é o [`Transmissor`]. As partes trocam de lugar
+//! conforme a organização escolhida.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use eframe::egui;
-use stream_audio::{AppComSom, CapturaDeSom, FonteDeSom, PacoteDeAudio};
-use stream_capture::{Borda, Captura, ErroCaptura, Fonte, FonteId, Opcoes};
-use stream_encode::{CodecDeVideo, Config, GravadorMp4, Grupo, Resolucao};
-use stream_net::{Emissor, Espectador, Quadro, SituacaoEncontro, Som, Transmissao};
+use eframe::egui::{
+    self, Align, Layout, Margin, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+use stream_capture::{Borda, ErroCaptura};
+use stream_core::{Resolucao, nome_amigavel};
+use stream_net::Permissao;
+use stream_tema::OndeIcone;
+use stream_tema::botoes::{Acao, Lugar};
 
-use crate::perfil::{Perfil, Reconhecimento, texto_do_reconhecimento};
-
-/// Duração do clipe de teste.
-const SEGUNDOS_DE_TESTE: f64 = 10.0;
-
-/// De onde vem o som, como escolhido na tela.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EscolhaDeSom {
-    /// Janela: só o aplicativo dela (se o Windows permitir). Monitor: o PC inteiro.
-    Automatico,
-    PcInteiro,
-    Aplicativo {
-        pid: u32,
-        nome: String,
-    },
-    Nenhum,
-}
-
-/// O que a tela pede para o app fazer depois de desenhar.
-pub enum Acao {
-    Nenhuma,
-    Voltar,
-}
+use crate::botoes::{self, Padrao};
+use crate::desenho::{self, Prancheta};
+use crate::erros::{self, Leitor};
+use crate::lista::Item;
+use crate::medidas::megabits;
+use crate::perfil::{
+    LugarDaLista, LugarDasPessoas, Organizacao, Perfil, Reconhecimento, texto_do_reconhecimento,
+};
+use crate::textos::{T, t, tf};
+use crate::transmissor::{EscolhaDeSom, Transmissor, abrir_pasta_com};
+use crate::visual::componentes::{self as c, ALTURA, Botao, Cara};
+use crate::visual::icones::{self, Icone};
+use crate::visual::{atual, caixa, cor, so_borda};
 
 pub struct Transmitir {
     perfil: Rc<RefCell<Perfil>>,
-    fontes: Result<Vec<Fonte>, ErroCaptura>,
-    /// Fonte em captura (guardada porque a lista pode mudar).
-    atual: Option<Fonte>,
-    captura: Option<Captura>,
-    /// Resolução máxima do vídeo codificado.
-    resolucao_envio: Resolucao,
-    /// Encoders da captura atual (um por codec que alguém está usando).
-    grupo: Option<Grupo>,
-    medida: MedidaDoEncoder,
-    /// Gravador do clipe de teste, usado pela thread do encoder.
-    gravador: Arc<Mutex<Option<GravadorMp4>>>,
-    erro_gravacao: Arc<Mutex<Option<String>>>,
-    /// Arquivo sendo gravado.
-    gravando: Option<PathBuf>,
-    /// Resultado do último clipe: o arquivo salvo ou o erro.
-    clipe: Option<Result<PathBuf, String>>,
-    previa: Option<egui::TextureHandle>,
-    /// Tamanho real da fonte em pixels.
-    resolucao: (u32, u32),
-    erro: Option<String>,
-    medidor: Medidor,
-    /// Transmissão aberta para os amigos.
-    transmissao: Option<Transmissao>,
-    /// Para onde o encoder manda os quadros (a transmissão aberta, se houver).
-    emissor: Arc<Mutex<Option<Emissor>>>,
-    erro_transmissao: Option<String>,
-    /// Taxa de envio de cada pessoa.
-    medidas_espectadores: Vec<(u64, MedidaDeTaxa)>,
-    escolha_som: EscolhaDeSom,
-    /// Aplicativos com som, para a lista de escolha.
-    apps_com_som: Vec<AppComSom>,
-    captura_som: Option<CapturaDeSom>,
-    /// Fonte que a captura de som atual tentou abrir (mesmo que tenha dado erro).
-    som_aberto: Option<FonteDeSom>,
-    erro_som: Option<String>,
-    /// Ganho do som enviado (1 a 5 = 100 % a 500 %), guardado no perfil.
-    ganho_som: f32,
+    /// Pessoa com os botões abertos (clicou no nome).
+    aberta: Option<u64>,
+    minimizadas_abertas: bool,
+    organizando: bool,
+    desenhando: bool,
+    prancheta: Prancheta,
+    copiado: Option<std::time::Instant>,
+}
+
+/// Divide a área do painel nas partes da tela.
+struct Partes {
+    lista: Option<Rect>,
+    opcoes: Rect,
+    video: Rect,
+    pessoas: Option<Rect>,
+    /// Linhas entre elas.
+    linhas: Vec<[egui::Pos2; 2]>,
+}
+
+fn dividir(area: Rect, o: &Organizacao, largura_da_lista: f32, com_pessoas: bool) -> Partes {
+    let mut resto = area;
+    let mut linhas = Vec::new();
+    let mut tirar = |resto: &mut Rect, lado: LugarDaLista, quanto: f32, embaixo: bool| -> Rect {
+        let antes = *resto;
+        let (parte, linha) = match lado {
+            LugarDaLista::Esquerda => {
+                resto.min.x += quanto;
+                (
+                    antes.with_max_x(resto.min.x),
+                    [resto.left_top(), resto.left_bottom()],
+                )
+            }
+            LugarDaLista::Direita => {
+                resto.max.x -= quanto;
+                (
+                    antes.with_min_x(resto.max.x),
+                    [resto.right_top(), resto.right_bottom()],
+                )
+            }
+            LugarDaLista::Topo | LugarDaLista::Menu if !embaixo => {
+                resto.min.y += quanto;
+                (
+                    antes.with_max_y(resto.min.y),
+                    [resto.left_top(), resto.right_top()],
+                )
+            }
+            _ => {
+                resto.max.y -= quanto;
+                (
+                    antes.with_min_y(resto.max.y),
+                    [resto.left_bottom(), resto.right_bottom()],
+                )
+            }
+        };
+        linhas.push(linha);
+        parte
+    };
+    let largura = area.width();
+    let lista = match o.lista {
+        LugarDaLista::Menu => None,
+        LugarDaLista::Topo => Some(tirar(&mut resto, LugarDaLista::Topo, 60.0, false)),
+        lado => Some(tirar(
+            &mut resto,
+            lado,
+            largura_da_lista.min(largura * 0.32),
+            false,
+        )),
+    };
+    let pessoas = com_pessoas.then(|| match o.pessoas {
+        // Sem largura para três colunas, as pessoas vão para baixo.
+        LugarDasPessoas::Esquerda if largura >= 760.0 => {
+            tirar(&mut resto, LugarDaLista::Esquerda, 224.0, false)
+        }
+        LugarDasPessoas::Direita if largura >= 760.0 => {
+            tirar(&mut resto, LugarDaLista::Direita, 224.0, false)
+        }
+        _ => tirar(
+            &mut resto,
+            LugarDaLista::Topo,
+            (area.height() * 0.3).clamp(90.0, 170.0),
+            true,
+        ),
+    });
+    let opcoes = tirar(&mut resto, LugarDaLista::Topo, 72.0, o.opcoes_embaixo);
+    Partes {
+        lista,
+        opcoes,
+        video: resto,
+        pessoas,
+        linhas,
+    }
+}
+
+/// Um pedaço da tela com margem, cortado no próprio tamanho.
+fn dentro<R>(
+    ui: &mut Ui,
+    nome: &str,
+    area: Rect,
+    margem: Margin,
+    conteudo: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut filho = ui.new_child(
+        UiBuilder::new()
+            .id_salt(nome)
+            .max_rect(area - margem)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    filho.set_clip_rect(area.intersect(ui.clip_rect()));
+    conteudo(&mut filho)
+}
+
+/// Imagem centralizada na área, na proporção dela. Devolve onde ficou.
+pub fn encaixar(area: Rect, imagem: Vec2) -> Rect {
+    let escala = (area.size() / imagem.max(Vec2::splat(1.0))).min_elem();
+    Rect::from_center_size(area.center(), imagem * escala)
 }
 
 impl Transmitir {
-    pub fn new(perfil: Rc<RefCell<Perfil>>) -> Self {
-        let ganho_som = f32::from(perfil.borrow().configuracoes.ganho_do_som) / 100.0;
+    pub fn nova(perfil: Rc<RefCell<Perfil>>) -> Self {
         Self {
-            ganho_som: ganho_som.clamp(1.0, stream_audio::GANHO_MAXIMO),
             perfil,
-            fontes: stream_capture::listar_fontes(),
-            atual: None,
-            captura: None,
-            resolucao_envio: Resolucao::P1080,
-            grupo: None,
-            medida: MedidaDoEncoder::default(),
-            gravador: Arc::new(Mutex::new(None)),
-            erro_gravacao: Arc::new(Mutex::new(None)),
-            gravando: None,
-            clipe: None,
-            previa: None,
-            resolucao: (0, 0),
-            erro: None,
-            medidor: Medidor::default(),
-            transmissao: None,
-            emissor: Arc::new(Mutex::new(None)),
-            erro_transmissao: None,
-            medidas_espectadores: Vec::new(),
-            escolha_som: EscolhaDeSom::Automatico,
-            apps_com_som: stream_audio::listar_aplicativos().unwrap_or_default(),
-            captura_som: None,
-            som_aberto: None,
-            erro_som: None,
+            aberta: None,
+            minimizadas_abertas: false,
+            organizando: false,
+            desenhando: false,
+            prancheta: Prancheta::nova(0),
+            copiado: None,
         }
     }
 
-    fn atualizar_lista(&mut self) {
-        self.fontes = stream_capture::listar_fontes();
-        self.apps_com_som = stream_audio::listar_aplicativos().unwrap_or_default();
-    }
-
-    fn iniciar(&mut self, ctx: &egui::Context, fonte: &Fonte) {
-        // Para a captura anterior antes de abrir outra (a transmissão continua aberta).
-        self.parar_captura();
-        let ctx = ctx.clone();
-        let ao_chegar = Arc::new(move || ctx.request_repaint());
-
-        // Cada pacote do encoder vai para quem está assistindo e para o gravador, se houver um
-        // clipe sendo gravado.
-        let gravador = Arc::clone(&self.gravador);
-        let erro_gravacao = Arc::clone(&self.erro_gravacao);
-        let emissor = Arc::clone(&self.emissor);
-        let destino: stream_encode::DestinoCompartilhado = Arc::new(move |pacote| {
-            if let Some(emissor) = travar(&emissor).as_ref()
-                && emissor.tem_espectadores()
-            {
-                emissor.enviar(&Quadro {
-                    codec: pacote.codec,
-                    dados: pacote.dados.as_slice().into(),
-                    tempo_100ns: pacote.tempo_100ns,
-                    chave: pacote.chave,
-                });
-            }
-            let mut gravador = travar(&gravador);
-            if let Some(g) = gravador.as_mut()
-                && let Err(e) = g.escrever(pacote)
-            {
-                *gravador = None;
-                *travar(&erro_gravacao) = Some(e.to_string());
-            }
-        });
-        let config = Config {
-            resolucao: self.resolucao_envio,
-            ..Config::default()
-        };
-        let grupo = Grupo::default();
-        grupo.definir_codecs(&self.codecs_necessarios());
-        let codificador = stream_encode::codificadores(config, grupo.clone(), destino);
-
-        let opcoes = Opcoes {
-            mostrar_borda: self.perfil.borrow().configuracoes.mostrar_borda,
-            ..Opcoes::default()
-        };
-        match Captura::iniciar(fonte.id, opcoes, ao_chegar, Some(codificador)) {
-            Ok(captura) => {
-                self.captura = Some(captura);
-                self.grupo = Some(grupo);
-                self.atual = Some(fonte.clone());
-            }
-            Err(e) => self.erro = Some(format!("Não deu para capturar \"{}\": {e}.", fonte.nome)),
-        }
-    }
-
-    /// Codecs que precisam de encoder agora: os das pessoas assistindo e o H.264, que fica
-    /// sempre ligado quando ninguém assiste (mostra a placa funcionando) e enquanto grava o
-    /// clipe de teste (o .mp4 é H.264).
-    fn codecs_necessarios(&self) -> Vec<CodecDeVideo> {
-        let mut codecs = self
-            .transmissao
-            .as_ref()
-            .map(Transmissao::codecs_em_uso)
-            .unwrap_or_default();
-        if codecs.is_empty() || self.gravando.is_some() {
-            codecs.push(CodecDeVideo::H264);
-        }
-        codecs
-    }
-
-    /// Para tudo: a captura e a transmissão.
-    fn parar(&mut self) {
-        self.parar_captura();
-        self.encerrar_transmissao();
-    }
-
-    fn parar_captura(&mut self) {
-        self.terminar_clipe();
-        self.captura_som = None;
-        self.som_aberto = None;
-        self.erro_som = None;
-        self.captura = None;
-        self.grupo = None;
-        self.medida = MedidaDoEncoder::default();
-        self.atual = None;
-        self.previa = None;
-        self.resolucao = (0, 0);
-        self.erro = None;
-        self.medidor = Medidor::default();
-    }
-
-    /// Busca o quadro novo (se houver) e atualiza a textura da prévia.
-    fn receber_quadro(&mut self, ctx: &egui::Context) {
-        let Some(captura) = &self.captura else {
-            return;
-        };
-        if let Some(erro) = captura.erro() {
-            let nome = self
-                .atual
-                .as_ref()
-                .map(|f| f.nome.clone())
-                .unwrap_or_default();
-            self.parar_captura();
-            self.erro = Some(match erro {
-                ErroCaptura::FonteIndisponivel => {
-                    format!("\"{nome}\" foi fechada ou desconectada. Escolha outra fonte.")
-                }
-                outro => format!("A captura parou: {outro}."),
-            });
-            self.atualizar_lista();
-            return;
-        }
-        let Some(quadro) = captura.ultimo_quadro() else {
-            return;
-        };
-        self.medidor.contar();
-        self.resolucao = (quadro.largura_original, quadro.altura_original);
-        let imagem = egui::ColorImage::from_rgba_unmultiplied(
-            [quadro.largura as usize, quadro.altura as usize],
-            &quadro.rgba,
-        );
-        match &mut self.previa {
-            Some(textura) => textura.set(imagem, egui::TextureOptions::LINEAR),
-            None => {
-                self.previa =
-                    Some(ctx.load_texture("previa", imagem, egui::TextureOptions::LINEAR));
-            }
-        }
-    }
-
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Acao {
+    /// Desenha a tela. Devolve `true` se a pessoa clicou em voltar.
+    pub fn ui(&mut self, ui: &mut Ui, motor: &mut Transmissor) -> bool {
         let ctx = ui.ctx().clone();
-        self.receber_quadro(&ctx);
-        self.atualizar_som();
-        // Um encoder para cada codec que alguém está usando (e o H.264 para o clipe de teste).
-        if let Some(grupo) = &self.grupo {
-            grupo.definir_codecs(&self.codecs_necessarios());
-        }
-        // Alguém entrou ou perdeu pacotes: o próximo quadro sai como quadro-chave.
-        if let (Some(transmissao), Some(grupo)) = (&self.transmissao, &self.grupo)
-            && transmissao.quadro_chave_pedido()
-        {
-            grupo.pedir_quadro_chave();
-        }
-        let mut acao = Acao::Nenhuma;
-
-        egui::Panel::left("fontes")
-            .default_size(280.0)
-            .resizable(true)
-            .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("← Voltar").clicked() {
-                        acao = Acao::Voltar;
-                    }
-                    if ui.button("Atualizar lista").clicked() {
-                        self.atualizar_lista();
-                    }
-                });
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.lista_de_fontes(ui, &ctx);
-                });
-            });
-
-        egui::CentralPanel::default().show(ui, |ui| self.area_da_previa(ui));
-        acao
-    }
-
-    fn lista_de_fontes(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let fontes = match &self.fontes {
-            Ok(fontes) => fontes.clone(),
-            Err(ErroCaptura::NaoSuportado) => {
-                ui.label("A captura de tela não funciona neste sistema.");
-                ui.weak(if cfg!(target_os = "linux") {
-                    "No Linux ela precisa de uma sessão gráfica (X11 ou Wayland) e do GStreamer."
-                } else if cfg!(target_os = "macos") {
-                    "No Mac ela precisa do macOS 12.3 ou mais novo."
-                } else {
-                    "O Stream captura a tela no Windows, no Linux e no macOS."
-                });
-                return;
-            }
-            Err(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, format!("Erro ao listar: {e}"));
-                return;
-            }
-        };
-
-        let atual = self.atual.as_ref().map(|f| f.id);
-        let mut escolhida = None;
-        for (titulo, monitores) in [("Monitores", true), ("Janelas", false)] {
-            ui.strong(titulo);
-            let do_grupo: Vec<&Fonte> = fontes
-                .iter()
-                .filter(|f| matches!(f.id, FonteId::Monitor(_)) == monitores)
-                .collect();
-            if do_grupo.is_empty() {
-                ui.weak("Nenhum encontrado.");
-            }
-            for fonte in do_grupo {
-                let selecionada = atual == Some(fonte.id);
-                let resposta = ui
-                    .add(
-                        egui::Button::selectable(selecionada, &fonte.nome)
-                            .truncate()
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
-                    )
-                    .on_hover_text(&fonte.nome);
-                if resposta.clicked() {
-                    escolhida = Some(fonte.clone());
-                }
-                if !fonte.detalhe.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&fonte.detalhe).small().weak())
-                                .truncate(),
-                        );
-                    });
-                }
-                ui.add_space(2.0);
-            }
-            ui.add_space(12.0);
-        }
-        if let Some(fonte) = escolhida
-            && atual != Some(fonte.id)
-        {
-            self.iniciar(ctx, &fonte);
-        }
-    }
-
-    fn area_da_previa(&mut self, ui: &mut egui::Ui) {
-        if let Some(erro) = &self.erro {
-            ui.colored_label(ui.visuals().warn_fg_color, erro);
-            ui.add_space(6.0);
-        }
-        let motivo_da_borda = match self.captura.as_ref().map(Captura::borda) {
-            Some(Borda::SemSuporte) => Some(
-                "A borda amarela continua: este Windows não deixa desligá-la (só o Windows 11 \
-                 deixa).",
-            ),
-            Some(Borda::Negada) => {
-                Some("A borda amarela continua: o Windows não deu permissão para desligá-la.")
-            }
-            _ => None,
-        };
-        if let Some(motivo) = motivo_da_borda {
-            ui.weak(motivo);
-            ui.add_space(6.0);
-        }
-
-        let Some(fonte) = self.atual.clone() else {
-            ui.centered_and_justified(|ui| {
-                ui.weak("Escolha um monitor ou uma janela na lista para ver a prévia.");
-            });
-            return;
-        };
-
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Parar").clicked() {
-                    self.parar();
-                }
-                if self.resolucao.0 > 0 {
-                    ui.weak(format!(
-                        "{} × {} · {:.0} quadros/s na prévia",
-                        self.resolucao.0,
-                        self.resolucao.1,
-                        self.medidor.por_segundo()
-                    ));
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&fonte.nome).strong()).truncate());
-                });
-            });
+        motor.lista.atualizar(&ctx, motor.ao_vivo());
+        let area = ui.max_rect();
+        let margem = if area.width() < 760.0 { 14.0 } else { 28.0 };
+        let topo = area.with_max_y(area.top() + 56.0);
+        let voltar = dentro(ui, "topo", topo, Margin::symmetric(margem as i8, 8), |ui| {
+            self.topo(ui, motor)
         });
-        ui.add_space(4.0);
-        self.area_do_envio(ui, &fonte);
-        self.area_do_som(ui);
-        ui.add_space(4.0);
-        ui.separator();
-        self.area_da_transmissao(ui);
-        ui.separator();
-        ui.add_space(4.0);
-
-        match &self.previa {
-            Some(textura) => {
-                let espaco = ui.available_size();
-                let tamanho = textura.resolution_vec2();
-                let escala = (espaco.x / tamanho.x).min(espaco.y / tamanho.y);
-                let tamanho = tamanho * escala;
-                ui.vertical_centered(|ui| {
-                    ui.image(egui::load::SizedTexture::new(textura.id(), tamanho));
-                });
-            }
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.weak("Esperando o primeiro quadro… (janelas minimizadas não enviam imagem)");
-                });
-            }
+        let corpo = Rect::from_min_max(
+            pos2(area.left() + margem, topo.bottom() + 4.0),
+            area.max - Vec2::splat(margem),
+        );
+        let v = atual();
+        caixa(ui.painter(), corpo, &v.e.panel, &v);
+        let o = self.perfil.borrow().configuracoes.organizacao;
+        let com_pessoas = motor.sala.as_ref().is_some_and(|s| {
+            !s.pedidos().is_empty() || !s.espectadores().is_empty() || !s.falhas().is_empty()
+        });
+        let partes = dividir(corpo, &o, v.e.largura_da_coluna, com_pessoas);
+        for linha in &partes.linhas {
+            ui.painter()
+                .line_segment(*linha, Stroke::new(1.0, v.linha()));
         }
-    }
-}
-
-impl Transmitir {
-    /// Linha do encoder: resolução de envio, estado da placa e o clipe de teste.
-    fn area_do_envio(&mut self, ui: &mut egui::Ui, fonte: &Fonte) {
-        // Atualiza a tela a cada 0,1 s para os números e o tempo do clipe andarem.
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-        self.conferir_clipe();
-        let Some(grupo) = &self.grupo else {
-            return;
-        };
-        // O encoder do melhor codec em uso aparece na linha; os outros, no texto de ajuda.
-        let paineis: Vec<_> = grupo
-            .paineis()
-            .into_iter()
-            .map(|(_, p)| p.estado())
-            .collect();
-        let Some(estado) = paineis.first().cloned() else {
-            return;
-        };
-        let outros: Vec<String> = paineis
-            .iter()
-            .skip(1)
-            .map(|e| match (&e.erro, &e.encoder) {
-                (Some(erro), _) => format!("{}: {erro}", nome_do_codec(e.codec)),
-                (None, Some(encoder)) => encoder.clone(),
-                (None, None) => format!("{}: abrindo…", nome_do_codec(e.codec)),
-            })
-            .collect();
-        self.medida.atualizar(estado.quadros, estado.bytes);
-
-        let mut nova_resolucao = self.resolucao_envio;
-        ui.horizontal(|ui| {
-            ui.label("Envio:");
-            egui::ComboBox::from_id_salt("resolucao_envio")
-                .selected_text(self.resolucao_envio.nome())
-                .width(90.0)
-                .show_ui(ui, |ui| {
-                    for r in Resolucao::TODAS {
-                        ui.selectable_value(&mut nova_resolucao, r, r.nome());
-                    }
+        if let Some(area) = partes.lista {
+            if o.lista == LugarDaLista::Topo {
+                dentro(ui, "lista", area, Margin::symmetric(12, 10), |ui| {
+                    self.lista_deitada(ui, motor);
                 });
-
-            if let Some(erro) = &estado.erro {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!(
-                        "Codificação {} na placa de vídeo indisponível: {erro}.",
-                        nome_do_codec(estado.codec)
-                    ),
-                );
-            } else if let Some(encoder) = &estado.encoder {
-                ui.add(
-                    egui::Label::new(format!(
-                        "{encoder} · {} × {} · {:.0} quadros/s · {}",
-                        estado.largura,
-                        estado.altura,
-                        self.medida.quadros_por_segundo,
-                        megabits(self.medida.bits_por_segundo),
-                    ))
-                    .truncate(),
-                )
-                .on_hover_text(format!(
-                    "Taxa pedida ao encoder: {}. Com a tela parada o encoder gasta menos.\n\
-                     Quadros pulados por estarem chegando rápido demais: {}.{}",
-                    megabits(f64::from(estado.bitrate_alvo)),
-                    estado.descartados,
-                    if outros.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "\nOutros encoders ligados (cada pessoa recebe o melhor codec que \
-                             o PC dela decodifica): {}.",
-                            outros.join("; ")
-                        )
-                    }
-                ));
             } else {
-                ui.weak("Abrindo o encoder da placa de vídeo…");
-            }
-        });
-        // Fonte menor que a resolução escolhida: o vídeo não é aumentado.
-        let (largura, altura) = self.resolucao;
-        let (caixa_l, caixa_a) = self.resolucao_envio.caixa();
-        if self.resolucao_envio != Resolucao::Original
-            && largura > 0
-            && largura < caixa_l
-            && altura < caixa_a
-        {
-            ui.weak(format!(
-                "Sua tela tem {largura} × {altura}; o vídeo sai nesse tamanho (não dá para aumentar \
-                 além da tela)."
-            ));
-        }
-
-        // O clipe de teste é só ferramenta de desenvolvimento: o app final não grava nada.
-        // Some na versão de lançamento (`cargo build --release`).
-        if cfg!(debug_assertions) {
-            ui.horizontal(|ui| {
-            let pronto = estado.erro.is_none() && estado.encoder.is_some();
-            match &self.gravando {
-                Some(_) => {
-                    let segundos = travar(&self.gravador)
-                        .as_ref()
-                        .map_or(0.0, GravadorMp4::segundos);
-                    ui.add_enabled(false, egui::Button::new("Gravando…"));
-                    ui.weak(format!(
-                        "{:.0} de {SEGUNDOS_DE_TESTE:.0} s (mexa em algo na tela para ver movimento no clipe)",
-                        segundos.floor()
-                    ));
-                }
-                None => {
-                    if ui
-                        .add_enabled(pronto, egui::Button::new("Gravar 10 s de teste"))
-                        .on_hover_text("Salva o vídeo codificado pela placa num arquivo .mp4.")
-                        .clicked()
-                    {
-                        self.comecar_clipe(&estado);
-                    }
-                    match &self.clipe {
-                        Some(Ok(caminho)) => {
-                            ui.weak(format!("Clipe salvo em {}", caminho.display()));
-                            if ui.button("Abrir pasta").clicked() {
-                                abrir_pasta_com(caminho);
-                            }
-                        }
-                        Some(Err(e)) => {
-                            ui.colored_label(ui.visuals().warn_fg_color, e);
-                        }
-                        None => {}
-                    }
-                }
-            }
-        });
-        }
-
-        if nova_resolucao != self.resolucao_envio {
-            self.resolucao_envio = nova_resolucao;
-            // O encoder abre com um tamanho fixo: troca de resolução recomeça a captura.
-            let ctx = ui.ctx().clone();
-            self.iniciar(&ctx, fonte);
-        }
-    }
-
-    fn comecar_clipe(&mut self, estado: &stream_encode::Estado) {
-        let caminho = match proximo_arquivo_de_teste() {
-            Ok(c) => c,
-            Err(e) => {
-                self.clipe = Some(Err(format!("Não deu para criar a pasta do clipe: {e}.")));
-                return;
-            }
-        };
-        match GravadorMp4::novo(
-            &caminho,
-            estado.largura,
-            estado.altura,
-            estado.quadros_por_segundo,
-        ) {
-            Ok(g) => {
-                *travar(&self.erro_gravacao) = None;
-                *travar(&self.gravador) = Some(g);
-                self.gravando = Some(caminho);
-                self.clipe = None;
-            }
-            Err(e) => self.clipe = Some(Err(format!("Não deu para gravar: {e}."))),
-        }
-    }
-
-    /// Termina o clipe quando chega a 10 s ou quando a gravação deu erro.
-    fn conferir_clipe(&mut self) {
-        if self.gravando.is_none() {
-            return;
-        }
-        if let Some(e) = travar(&self.erro_gravacao).take() {
-            self.gravando = None;
-            self.clipe = Some(Err(format!("A gravação parou: {e}.")));
-            return;
-        }
-        let segundos = travar(&self.gravador)
-            .as_ref()
-            .map_or(0.0, GravadorMp4::segundos);
-        if segundos >= SEGUNDOS_DE_TESTE {
-            self.terminar_clipe();
-        }
-    }
-
-    fn terminar_clipe(&mut self) {
-        let Some(caminho) = self.gravando.take() else {
-            return;
-        };
-        let gravador = travar(&self.gravador).take();
-        self.clipe = Some(match gravador.map(GravadorMp4::finalizar) {
-            Some(Ok(())) => Ok(caminho),
-            Some(Err(e)) => Err(format!("Não deu para salvar o clipe: {e}.")),
-            None => Err("A gravação parou antes da hora.".into()),
-        });
-    }
-}
-
-impl Transmitir {
-    /// Aplicativo da janela em captura, se for uma janela.
-    fn app_da_janela(&self) -> Option<(u32, String)> {
-        match self.atual.as_ref()?.id {
-            FonteId::Janela(janela) => stream_audio::processo_da_janela(janela),
-            FonteId::Monitor(_) => None,
-        }
-    }
-
-    /// De onde o som deve vir agora (`None`: sem som ou sem captura).
-    fn fonte_de_som(&self) -> Option<FonteDeSom> {
-        self.atual.as_ref()?;
-        match &self.escolha_som {
-            EscolhaDeSom::Nenhum => None,
-            EscolhaDeSom::PcInteiro => Some(FonteDeSom::PcInteiro),
-            EscolhaDeSom::Aplicativo { pid, .. } => Some(FonteDeSom::Aplicativo { pid: *pid }),
-            EscolhaDeSom::Automatico => Some(match self.app_da_janela() {
-                Some((pid, _)) if stream_audio::suporta_som_de_aplicativo() => {
-                    FonteDeSom::Aplicativo { pid }
-                }
-                _ => FonteDeSom::PcInteiro,
-            }),
-        }
-    }
-
-    /// Abre, troca ou fecha a captura de som conforme a escolha e a fonte de vídeo.
-    fn atualizar_som(&mut self) {
-        let desejada = if stream_audio::suportado() {
-            self.fonte_de_som()
-        } else {
-            None
-        };
-        if desejada == self.som_aberto {
-            return;
-        }
-        self.captura_som = None;
-        self.erro_som = None;
-        self.som_aberto = desejada;
-        let Some(fonte) = desejada else {
-            return;
-        };
-        // Cada pacote de som vai para quem está assistindo, pela mesma conexão do vídeo.
-        let emissor = Arc::clone(&self.emissor);
-        let destino = Box::new(move |pacote: PacoteDeAudio| {
-            if let Some(emissor) = travar(&emissor).as_ref()
-                && emissor.tem_espectadores()
-            {
-                emissor.enviar_som(&Som {
-                    dados: pacote.dados.into(),
-                    tempo_100ns: pacote.tempo_100ns,
+                dentro(ui, "lista", area, Margin::same(10), |ui| {
+                    self.lista_em_pe(ui, motor);
                 });
             }
+        }
+        dentro(ui, "opcoes", partes.opcoes, Margin::same(12), |ui| {
+            self.opcoes(ui, motor, o.lista == LugarDaLista::Menu);
         });
-        match CapturaDeSom::iniciar(fonte, destino) {
-            Ok(captura) => {
-                // O ganho escolhido continua valendo ao trocar de fonte.
-                captura.definir_ganho(self.ganho_som);
-                self.captura_som = Some(captura);
-            }
-            Err(e) => self.erro_som = Some(e.to_string()),
-        }
-    }
-
-    fn texto_da_escolha(&self, escolha: &EscolhaDeSom) -> String {
-        match escolha {
-            EscolhaDeSom::Automatico => match self.app_da_janela() {
-                Some((_, nome)) if stream_audio::suporta_som_de_aplicativo() => {
-                    format!("Automático: só {nome}")
-                }
-                _ => "Automático: PC inteiro".into(),
-            },
-            EscolhaDeSom::PcInteiro => "PC inteiro".into(),
-            EscolhaDeSom::Aplicativo { nome, .. } => format!("Só {nome}"),
-            EscolhaDeSom::Nenhum => "Sem som".into(),
-        }
-    }
-
-    /// Linha "Som:": de onde vem o som e se ele está chegando.
-    fn area_do_som(&mut self, ui: &mut egui::Ui) {
-        if !stream_audio::suportado() {
-            ui.horizontal(|ui| {
-                ui.label("Som:");
-                ui.weak(format!("{}.", stream_audio::MENSAGEM_SEM_SOM));
+        dentro(ui, "video", partes.video, Margin::same(16), |ui| {
+            self.video(ui, motor);
+        });
+        if let Some(area) = partes.pessoas {
+            dentro(ui, "pessoas", area, Margin::same(12), |ui| {
+                self.pessoas(ui, motor);
             });
-            return;
         }
-        let mut nova = self.escolha_som.clone();
-        let mut abriu = false;
-        ui.horizontal(|ui| {
-            ui.label("Som:");
-            let resposta = egui::ComboBox::from_id_salt("escolha_som")
-                .selected_text(self.texto_da_escolha(&self.escolha_som))
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for escolha in [
-                        EscolhaDeSom::Automatico,
-                        EscolhaDeSom::PcInteiro,
-                        EscolhaDeSom::Nenhum,
-                    ] {
-                        let texto = self.texto_da_escolha(&escolha);
-                        ui.selectable_value(&mut nova, escolha, texto);
-                    }
-                    if stream_audio::suporta_som_de_aplicativo() {
-                        ui.separator();
-                        if self.apps_com_som.is_empty() {
-                            ui.weak("Nenhum aplicativo com som aberto.");
+        if self.organizando {
+            let mut o = o;
+            let (_, fora) = c::dialogo(&ctx, "organizar", 520.0, |ui| {
+                ui.horizontal(|ui| {
+                    c::subtitulo(ui, t(T::Organizar));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if c::botao(ui, t(T::Pronto)).clicked() {
+                            self.organizando = false;
                         }
-                        for app in &self.apps_com_som {
-                            let escolha = EscolhaDeSom::Aplicativo {
-                                pid: app.pid,
-                                nome: app.nome.clone(),
-                            };
-                            let texto = if app.tocando {
-                                format!("Só {} 🔊", app.nome)
-                            } else {
-                                format!("Só {}", app.nome)
-                            };
-                            ui.selectable_value(&mut nova, escolha, texto);
-                        }
-                    } else {
-                        ui.weak(format!(
-                            "Som de um aplicativo só: {}.",
-                            stream_audio::REQUISITO_DO_SOM_DE_APLICATIVO
-                        ));
-                    }
+                    });
                 });
-            abriu = resposta.response.clicked();
-            ui.label("Ganho:");
-            let ganho = ui
-                .add(
-                    egui::Slider::new(&mut self.ganho_som, 1.0..=stream_audio::GANHO_MAXIMO)
-                        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                        .custom_parser(|t| {
-                            t.trim()
-                                .trim_end_matches('%')
-                                .trim()
-                                .parse::<f64>()
-                                .ok()
-                                .map(|v| v / 100.0)
-                        }),
-                )
-                .on_hover_text(
-                    "Aumenta o som enviado sem mudar o volume do seu PC. Um limitador evita \
-                     estourar.",
-                );
-            if ganho.changed()
-                && let Some(captura) = &self.captura_som
-            {
-                captura.definir_ganho(self.ganho_som);
+                ui.add_space(8.0);
+                organizacao(ui, &mut o);
+            });
+            if fora {
+                self.organizando = false;
             }
-            // Lembra o ganho ao soltar o controle (não a cada passo do arraste).
-            if ganho.drag_stopped() || (ganho.changed() && !ganho.dragged()) {
-                let mut perfil = self.perfil.borrow_mut();
-                perfil.configuracoes.ganho_do_som = (self.ganho_som * 100.0).round() as u16;
+            let mut perfil = self.perfil.borrow_mut();
+            if perfil.configuracoes.organizacao != o {
+                perfil.configuracoes.organizacao = o;
                 perfil.salvar_configuracoes();
             }
-            match (&self.captura_som, &self.erro_som) {
-                (_, Some(erro)) => {
-                    ui.colored_label(ui.visuals().warn_fg_color, primeira_maiuscula(erro));
+        }
+        self.aviso_da_previa(&ctx, motor);
+        voltar
+    }
+
+    /// Voltar, o título e os botões da tela.
+    fn topo(&mut self, ui: &mut Ui, motor: &mut Transmissor) -> bool {
+        let estreita = ui.available_width() < 860.0;
+        let ao_vivo = motor.ao_vivo();
+        let mut acao = None;
+        let mut voltar = false;
+        let copiado = self
+            .copiado
+            .is_some_and(|c| c.elapsed() < std::time::Duration::from_secs(2));
+        let mut padroes =
+            vec![Padrao::novo(Acao::Organizar, t(T::Organizar), Icone::Organizar).cara(Cara::Leve)];
+        if ao_vivo {
+            padroes.push(
+                Padrao::novo(Acao::Desenhar, t(T::Desenhar), Icone::Lapis)
+                    .cara(Cara::Leve)
+                    .ligado(motor.atual.is_some() && !motor.pausada),
+            );
+            padroes.push(Padrao::novo(
+                Acao::CopiarConvite,
+                t(if copiado {
+                    T::Copiado
+                } else {
+                    T::CopiarConvite
+                }),
+                if copiado { Icone::Certo } else { Icone::Copiar },
+            ));
+            padroes.push(if motor.pausada {
+                Padrao::novo(Acao::Pausar, t(T::Retomar), Icone::Play)
+            } else {
+                Padrao::novo(Acao::Pausar, t(T::Pausar), Icone::Pausar)
+            });
+            padroes.push(
+                Padrao::novo(Acao::Encerrar, t(T::EncerrarStream), Icone::Parar).cara(Cara::Perigo),
+            );
+        } else {
+            padroes.push(
+                Padrao::novo(Acao::AbrirStream, t(T::AbrirStream), Icone::Antena)
+                    .cara(Cara::Primario)
+                    .ligado(motor.atual.is_some()),
+            );
+        }
+        ui.horizontal(|ui| {
+            voltar = Botao::icone(Icone::Voltar, t(T::Voltar))
+                .cara(Cara::Leve)
+                .mostrar(ui)
+                .clicked();
+            let v = atual();
+            if !estreita || !ao_vivo {
+                let titulo = crate::visual::trabalho(
+                    t(T::Transmitir),
+                    &v.e.heading,
+                    v.e.heading.tamanho,
+                    v.texto(),
+                );
+                ui.add(egui::Label::new(titulo).extend());
+            }
+            if ao_vivo {
+                ao_vivo_na_tela(ui, motor.pausada);
+            }
+            acao = botoes::barra(ui, &padroes, Lugar::Esquerda, estreita);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                acao = acao.or(botoes::barra(ui, &padroes, Lugar::Direita, estreita));
+            });
+        });
+        match acao {
+            Some(Acao::Organizar) => self.organizando = true,
+            Some(Acao::Desenhar) => self.desenhando = !self.desenhando,
+            Some(Acao::AbrirStream) => {
+                motor.abrir_sala();
+                self.desenhando = false;
+            }
+            Some(Acao::CopiarConvite) => {
+                if let Some(sala) = &motor.sala {
+                    ui.ctx().copy_text(sala.convite());
+                    self.copiado = Some(std::time::Instant::now());
                 }
-                (Some(captura), None) => {
-                    let estado = captura.estado();
-                    if let Some(erro) = &estado.erro {
-                        ui.colored_label(ui.visuals().warn_fg_color, primeira_maiuscula(erro));
-                    } else {
-                        ui.add(
-                            egui::ProgressBar::new(estado.nivel)
-                                .desired_width(80.0)
-                                .desired_height(8.0),
-                        )
-                        .on_hover_text("Volume do som capturado agora.");
-                        ui.weak(if estado.descricao.is_empty() {
-                            "abrindo…".to_string()
-                        } else {
-                            format!("capturando: {}", estado.descricao)
-                        });
+            }
+            Some(Acao::Pausar) => motor.definir_pausa(!motor.pausada),
+            Some(Acao::Encerrar) => motor.encerrar(),
+            _ => {}
+        }
+        voltar
+    }
+
+    fn lista_em_pe(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                self.conteudo_da_lista(ui, motor);
+            });
+    }
+
+    /// As linhas da lista, em grupos. Vale para a coluna e para o menu.
+    fn conteudo_da_lista(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        if let Some(erro) = &motor.lista.erro {
+            let texto = match erro {
+                ErroCaptura::NaoSuportado => t(T::SemCaptura).to_string(),
+                outro => crate::transmissor::texto_da_captura(outro),
+            };
+            c::alerta(ui, &texto);
+            return;
+        }
+        if !motor.lista.pronta() {
+            c::apoio(ui, t(T::ProcurandoFontes));
+            return;
+        }
+        let itens = motor.lista.itens.clone();
+        let mut escolhido = None;
+        let grupos = [
+            (T::GrupoTelas, itens.iter().filter(|i| i.e_tela()).collect()),
+            (
+                T::GrupoJanelas,
+                itens
+                    .iter()
+                    .filter(|i| !i.e_tela() && !i.fonte.minimizada)
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        for (nome, grupo) in grupos {
+            if grupo.is_empty() {
+                continue;
+            }
+            cabecalho(ui, t(nome), None);
+            for item in grupo {
+                if self.linha_da_fonte(ui, motor, item, 0.0) {
+                    escolhido = Some(item.clone());
+                }
+            }
+            ui.add_space(8.0);
+        }
+        let minimizadas: Vec<&Item> = itens.iter().filter(|i| i.fonte.minimizada).collect();
+        if !minimizadas.is_empty() {
+            let nome = format!("{} ({})", t(T::GrupoMinimizadas), minimizadas.len());
+            if cabecalho(ui, &nome, Some(self.minimizadas_abertas)) {
+                self.minimizadas_abertas = !self.minimizadas_abertas;
+            }
+            if self.minimizadas_abertas {
+                for item in minimizadas {
+                    if self.linha_da_fonte(ui, motor, item, 0.0) {
+                        escolhido = Some(item.clone());
                     }
                 }
-                (None, None) => {
-                    ui.weak("quem assiste só vê a imagem.");
+            }
+        }
+        if let Some(item) = escolhido {
+            motor.escolher(&item);
+        }
+    }
+
+    fn lista_deitada(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        if motor.lista.erro.is_some() || !motor.lista.pronta() {
+            self.conteudo_da_lista(ui, motor);
+            return;
+        }
+        let itens = motor.lista.itens.clone();
+        let mut escolhido = None;
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // As minimizadas por último, como na coluna.
+                    for minimizada in [false, true] {
+                        for item in itens.iter().filter(|i| i.fonte.minimizada == minimizada) {
+                            if self.linha_da_fonte(ui, motor, item, 150.0) {
+                                escolhido = Some(item.clone());
+                            }
+                        }
+                    }
+                });
+            });
+        if let Some(item) = escolhido {
+            motor.escolher(&item);
+        }
+    }
+
+    /// Uma fonte da lista (`largura` 0: toda a largura). Devolve `true` no clique.
+    fn linha_da_fonte(&self, ui: &mut Ui, motor: &Transmissor, item: &Item, largura: f32) -> bool {
+        let v = atual();
+        let no_ar = motor
+            .atual
+            .as_ref()
+            .is_some_and(|f| f.item.fonte.id == item.fonte.id);
+        let na_previa = motor
+            .previa
+            .as_ref()
+            .is_some_and(|f| f.item.fonte.id == item.fonte.id);
+        let largura = if largura > 0.0 {
+            largura
+        } else {
+            ui.available_width()
+        };
+        let (area, resposta) = ui.allocate_exact_size(vec2(largura, 40.0), Sense::click());
+        let nome = item.nome();
+        resposta.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, no_ar || na_previa, &nome)
+        });
+        let p = ui.painter();
+        let base = cor(v.e.sidebar.0.cor);
+        if no_ar {
+            p.rect_filled(area, 9, base.gamma_multiply(0.14));
+        } else if resposta.hovered() || resposta.has_focus() || na_previa {
+            p.rect_filled(area, 9, base.gamma_multiply(0.07));
+        }
+        if na_previa {
+            p.rect_stroke(
+                area.shrink(1.0),
+                9,
+                Stroke::new(1.5, v.alerta()),
+                StrokeKind::Inside,
+            );
+        }
+        let mut x = area.left() + 10.0;
+        let com_icones = self.perfil.borrow().configuracoes.organizacao.com_icones;
+        let apagada = item.fonte.minimizada;
+        if com_icones {
+            let lugar = Rect::from_center_size(pos2(x + 10.0, area.center().y), Vec2::splat(20.0));
+            match motor.lista.icone(item.fonte.id) {
+                Some(textura) => {
+                    let claro = if apagada { 140 } else { 255 };
+                    p.image(
+                        textura.id(),
+                        lugar,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        egui::Color32::from_white_alpha(claro),
+                    );
                 }
+                None => {
+                    let icone = if item.e_tela() {
+                        Icone::Tv
+                    } else {
+                        Icone::Janela
+                    };
+                    let estilo = if v.e.icon.aparece(OndeIcone::Coluna) {
+                        v.e.icon.estilo
+                    } else {
+                        stream_tema::EstiloDeIcone::Linha
+                    };
+                    icones::com_estilo(p, lugar.shrink(1.0), icone, base, estilo);
+                }
+            }
+            x += 30.0;
+        }
+        let ponto = if no_ar && motor.ao_vivo() { 16.0 } else { 0.0 };
+        let mut job = crate::visual::trabalho(
+            &nome,
+            &v.e.sidebar.0,
+            v.e.sidebar.0.tamanho,
+            if apagada {
+                base.gamma_multiply(0.6)
+            } else {
+                base
+            },
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(area.right() - x - 8.0 - ponto);
+        let galera = p.layout_job(job);
+        p.galley(
+            pos2(x, area.center().y - galera.size().y / 2.0),
+            galera,
+            base,
+        );
+        if ponto > 0.0 {
+            p.circle_filled(pos2(area.right() - 12.0, area.center().y), 4.0, v.vivo());
+        }
+        let dica = item.dica();
+        let clicou = resposta.clicked();
+        let resposta = resposta.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !dica.is_empty() {
+            resposta.on_hover_text(dica);
+        }
+        clicou
+    }
+
+    /// Qualidade, som, volume e detalhes.
+    fn opcoes(&mut self, ui: &mut Ui, motor: &mut Transmissor, com_lista: bool) {
+        egui::ScrollArea::horizontal()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if com_lista {
+                        let nome = motor
+                            .previa
+                            .as_ref()
+                            .or(motor.atual.as_ref())
+                            .map_or_else(|| t(T::Escolher).into(), |f| f.item.nome());
+                        c::seletor(ui, t(T::OQueMostrar), &nome, 190.0, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .show(ui, |ui| self.conteudo_da_lista(ui, motor));
+                        });
+                    }
+                    c::seletor(
+                        ui,
+                        t(T::Qualidade),
+                        nome_da_qualidade(motor.resolucao),
+                        122.0,
+                        |ui| {
+                            for r in Resolucao::PARA_TRANSMITIR {
+                                if c::item(ui, nome_da_qualidade(r), r == motor.resolucao).clicked()
+                                {
+                                    motor.definir_resolucao(r);
+                                }
+                            }
+                        },
+                    );
+                    self.opcao_de_som(ui, motor);
+                    if stream_audio::suportado() {
+                        self.opcao_de_volume(ui, motor);
+                    }
+                    if motor.atual.is_some() {
+                        self.detalhes(ui, motor);
+                    }
+                });
+            });
+    }
+
+    fn opcao_de_som(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let automatico = |motor: &Transmissor| match &motor.atual {
+            Some(f) => {
+                let mut nome = motor.nome_do_som(&f.item);
+                if motor.escolha_de_som != EscolhaDeSom::Automatico {
+                    nome.clear();
+                }
+                nome
+            }
+            None => String::new(),
+        };
+        let valor = if stream_audio::suportado() {
+            match &motor.escolha_de_som {
+                EscolhaDeSom::Automatico => match automatico(motor).as_str() {
+                    "" => t(T::Automatico).to_string(),
+                    nome => format!("{} ({nome})", t(T::Automatico)),
+                },
+                EscolhaDeSom::PcInteiro => t(T::PcInteiro).into(),
+                EscolhaDeSom::Aplicativo { nome, .. } => nome.clone(),
+                EscolhaDeSom::Nenhum => t(T::SemSom).into(),
+            }
+        } else {
+            t(T::SemSom).into()
+        };
+        c::seletor(ui, t(T::Som), &valor, 190.0, |ui| {
+            if !stream_audio::suportado() {
+                c::apoio(ui, t(T::SomNaoFunciona));
+                return;
+            }
+            let mut nova = None;
+            for (escolha, nome) in [
+                (EscolhaDeSom::Automatico, T::Automatico),
+                (EscolhaDeSom::PcInteiro, T::PcInteiro),
+                (EscolhaDeSom::Nenhum, T::SemSom),
+            ] {
+                if c::item(ui, t(nome), motor.escolha_de_som == escolha).clicked() {
+                    nova = Some(escolha);
+                }
+            }
+            if stream_audio::suporta_som_de_aplicativo() {
+                cabecalho(ui, t(T::UmAplicativo), None);
+                if motor.lista.apps.is_empty() {
+                    c::apoio(ui, t(T::NenhumAplicativo));
+                }
+                for app in &motor.lista.apps {
+                    let nome = nome_amigavel(&app.nome);
+                    let marcado = matches!(
+                        &motor.escolha_de_som,
+                        EscolhaDeSom::Aplicativo { pid, .. } if *pid == app.pid
+                    );
+                    let icone = app.tocando.then_some(Icone::Som);
+                    let largura = ui.available_width();
+                    if Botao::novo(&nome)
+                        .com_icone(icone)
+                        .cara(Cara::Leve)
+                        .selecionado(marcado)
+                        .a_esquerda()
+                        .minimo(vec2(largura, 32.0))
+                        .mostrar(ui)
+                        .clicked()
+                    {
+                        nova = Some(EscolhaDeSom::Aplicativo { pid: app.pid, nome });
+                    }
+                }
+            } else {
+                c::apoio(ui, t(T::SomDeAppNaoFunciona));
+            }
+            if let Some(nova) = nova {
+                motor.escolha_de_som = nova;
             }
         });
-        // Abriu a lista: atualiza quem está tocando som.
-        if abriu {
-            self.apps_com_som = stream_audio::listar_aplicativos().unwrap_or_default();
-        }
-        self.escolha_som = nova;
     }
 
-    fn abrir_transmissao(&mut self) {
-        let mut conexao = self.perfil.borrow().conexao();
-        conexao.codecs = stream_encode::codecs_suportados();
-        match Transmissao::iniciar(conexao) {
-            Ok(t) => {
-                *travar(&self.emissor) = Some(t.emissor());
-                self.transmissao = Some(t);
-                self.erro_transmissao = None;
+    fn opcao_de_volume(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let valor = format!("{:.0} %", motor.ganho * 100.0);
+        c::seletor(ui, t(T::Volume), &valor, 116.0, |ui| {
+            ui.set_width(260.0);
+            let mut porcento = motor.ganho * 100.0;
+            let maximo = stream_audio::GANHO_MAXIMO * 100.0;
+            let r = c::deslizador(ui, &mut porcento, 100.0..=maximo, 5.0, " %");
+            if r.changed() {
+                motor.definir_ganho(porcento / 100.0);
             }
-            Err(e) => {
-                self.erro_transmissao = Some(format!("Não deu para abrir a transmissão: {e}."));
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
+                let mut perfil = self.perfil.borrow_mut();
+                perfil.configuracoes.ganho_do_som = porcento.round() as u16;
+                perfil.salvar_configuracoes();
             }
-        }
+            c::apoio(ui, t(T::VolumeExplica));
+        });
     }
 
-    fn encerrar_transmissao(&mut self) {
-        *travar(&self.emissor) = None;
-        self.transmissao = None;
-        self.medidas_espectadores.clear();
-    }
-
-    /// Linha "Amigos": abrir a transmissão, o convite, a sala de espera e quem está assistindo.
-    fn area_da_transmissao(&mut self, ui: &mut egui::Ui) {
-        if let Some(erro) = &self.erro_transmissao {
-            ui.colored_label(ui.visuals().warn_fg_color, erro);
-        }
-        let Some(transmissao) = &self.transmissao else {
-            ui.horizontal(|ui| {
-                ui.label("Amigos:");
-                if ui
-                    .button("Abrir transmissão")
-                    .on_hover_text(
-                        "Cria um convite para até 3 pessoas. Você aprova cada uma antes de ela \
-                         ver a sua tela; a conexão é direta e cifrada.",
-                    )
-                    .clicked()
-                {
-                    self.abrir_transmissao();
+    /// O botão de informações: codec, tamanho, quadros, som e o clipe de teste.
+    fn detalhes(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let resposta = Botao::icone(Icone::Info, t(T::Detalhes))
+            .minimo(vec2(48.0, 48.0))
+            .mostrar(ui);
+        egui::Popup::menu(&resposta)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(340.0);
+                c::subtitulo(ui, t(T::Detalhes));
+                for linha in motor.detalhes() {
+                    c::texto(ui, &linha);
                 }
-                ui.weak("Só você vê esta prévia até abrir a transmissão.");
+                let medida = &motor.medida;
+                c::apoio(
+                    ui,
+                    &format!(
+                        "{} · {}",
+                        tf(
+                            T::QuadrosPorSegundo,
+                            &[("n", &format!("{:.0}", medida.quadros_por_segundo))]
+                        ),
+                        megabits(medida.bits_por_segundo)
+                    ),
+                );
+                if let Some(f) = &motor.atual {
+                    let (l, a) = f.tamanho;
+                    c::apoio(ui, &tf(T::FonteDe, &[("tamanho", &format!("{l} × {a}"))]));
+                    let borda = match f.borda() {
+                        Borda::SemSuporte | Borda::Negada => Some(t(T::BordaContinua)),
+                        _ => None,
+                    };
+                    if let Some(borda) = borda {
+                        c::apoio(ui, borda);
+                    }
+                }
+                match (&motor.som, &motor.erro_do_som) {
+                    (_, Some(erro)) => {
+                        c::alerta(ui, &tf(T::ProblemaNoSom, &[("erro", erro)]));
+                    }
+                    (Some(som), None) => {
+                        let estado = som.estado();
+                        if let Some(erro) = &estado.erro {
+                            c::alerta(ui, &tf(T::ProblemaNoSom, &[("erro", erro)]));
+                        } else {
+                            ui.horizontal(|ui| {
+                                c::apoio(ui, t(T::Som));
+                                ui.add(
+                                    egui::ProgressBar::new(estado.nivel)
+                                        .desired_width(160.0)
+                                        .desired_height(6.0),
+                                );
+                            });
+                        }
+                        if motor.som_inclui_o_stream() {
+                            c::apoio(ui, t(T::SonsCalados));
+                        }
+                    }
+                    (None, None) => {}
+                }
+                ui.separator();
+                if motor.gravando.is_some() {
+                    c::apoio(ui, t(T::GravandoTeste));
+                } else if c::botao(ui, t(T::GravarTeste)).clicked() {
+                    motor.gravar_clipe();
+                }
+                match &motor.clipe {
+                    Some(Ok(caminho)) => {
+                        c::apoio(ui, &caminho.display().to_string());
+                        if c::botao(ui, t(T::AbrirPasta)).clicked() {
+                            abrir_pasta_com(caminho);
+                        }
+                    }
+                    Some(Err(erro)) => {
+                        c::alerta(ui, &tf(T::TesteFalhou, &[("erro", erro)]));
+                    }
+                    None => {}
+                }
             });
+    }
+
+    /// A imagem que está no ar ou a prévia privada, com os avisos em cima.
+    fn video(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let v = atual();
+        ui.spacing_mut().item_spacing.y = 10.0;
+        if let Some(erro) = motor.erro_da_sala.clone()
+            && erros::cartao(ui, &erro, Leitor::Transmite, None)
+        {
+            motor.erro_da_sala = None;
+        }
+        if let Some(erro) = motor.erro.clone() {
+            c::cartao(ui, Some(v.alerta()), |ui| {
+                ui.horizontal(|ui| {
+                    c::icone(ui, Icone::Alerta, 18.0, v.alerta());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Botao::icone(Icone::Fechar, t(T::Dispensar))
+                            .cara(Cara::Leve)
+                            .minimo(vec2(28.0, 28.0))
+                            .mostrar(ui)
+                            .clicked()
+                        {
+                            motor.erro = None;
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| c::texto(ui, &erro));
+                    });
+                });
+            });
+        }
+        if let Some(nome) = &motor.perdida {
+            let quantas = motor.nomes().len();
+            c::cartao(ui, Some(v.alerta()), |ui| {
+                c::subtitulo(ui, &tf(T::FonteFechou, &[("nome", nome)]));
+                if motor.ao_vivo() {
+                    c::apoio(
+                        ui,
+                        &match quantas {
+                            0 => t(T::SalaContinuaVazia).to_string(),
+                            1 => t(T::UmaPessoaVera).to_string(),
+                            n => tf(T::PessoasVerao, &[("n", &n)]),
+                        },
+                    );
+                }
+            });
+        }
+        if motor.previa.is_some() {
+            self.previa_privada(ui, motor);
+            return;
+        }
+        let area = ui.available_rect_before_wrap();
+        let Some(fluxo) = &motor.atual else {
+            if motor.perdida.is_none() {
+                no_meio(ui, area, t(T::EscolhaAoLado));
+            }
             return;
         };
-
-        let mut encerrar = false;
-        let convite = transmissao.convite();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Convite:");
-            ui.strong(egui::RichText::new(&convite).monospace().size(16.0));
-            if ui
-                .small_button("Copiar")
-                .on_hover_text("Mande para quem vai assistir (ele não mostra o seu IP).")
-                .clicked()
-            {
-                ui.ctx().copy_text(convite.clone());
+        let minimizada = motor
+            .lista
+            .itens
+            .iter()
+            .any(|i| i.fonte.id == fluxo.item.fonte.id && i.fonte.minimizada);
+        let Some(textura) = &fluxo.imagem else {
+            let texto = if minimizada {
+                tf(T::EstaMinimizada, &[("nome", &fluxo.item.nome())])
+            } else {
+                t(T::EsperandoImagem).into()
+            };
+            no_meio(ui, area, &texto);
+            return;
+        };
+        let com_desenho = self.desenhando && motor.ao_vivo() && !motor.pausada;
+        let lugar = if com_desenho {
+            area.with_min_x(area.left() + 52.0)
+        } else {
+            area
+        };
+        let imagem = encaixar(lugar, textura.resolution_vec2());
+        pintar_imagem(ui, textura, imagem, if motor.pausada { 90 } else { 255 });
+        if let Some(sala) = &motor.sala {
+            let lousa = sala.lousa();
+            desenho::pintar(ui.painter(), imagem, &lousa);
+            if com_desenho {
+                let nome = self.perfil.borrow().configuracoes.nome.clone();
+                let mut comandos = dentro(
+                    ui,
+                    "ferramentas",
+                    area.with_max_x(area.left() + 44.0),
+                    Margin::same(0),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                egui::Frame::new()
+                                    .fill(cor(v.botao()))
+                                    .corner_radius(12)
+                                    .inner_margin(5)
+                                    .show(ui, |ui| {
+                                        botao_de_interacao(ui, sala);
+                                        self.prancheta.barra(ui, Permissao::Desenhar, true)
+                                    })
+                                    .inner
+                            })
+                            .inner
+                    },
+                );
+                comandos.extend(self.prancheta.usar(
+                    ui,
+                    imagem,
+                    Permissao::Desenhar,
+                    &lousa,
+                    (0, true),
+                    0,
+                ));
+                for comando in comandos {
+                    sala.desenhar(&nome, comando);
+                }
             }
-            ui.weak(format!(
-                "· {}",
-                texto_da_situacao(
-                    &transmissao.situacao_do_encontro(),
-                    &self.perfil.borrow().configuracoes.descricao_do_modo()
-                )
-            ));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Encerrar transmissão").clicked() {
-                    encerrar = true;
+        }
+        if motor.pausada {
+            etiqueta(ui, imagem, t(T::PausadaExplica), v.alerta());
+        } else if minimizada {
+            etiqueta(
+                ui,
+                imagem,
+                &tf(T::EstaMinimizada, &[("nome", &fluxo.item.nome())]),
+                v.alerta(),
+            );
+        }
+    }
+
+    /// O que vai ao ar se a pessoa confirmar.
+    fn previa_privada(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let v = atual();
+        let Some(previa) = &motor.previa else {
+            return;
+        };
+        let (nome, som) = (previa.item.nome(), motor.nome_do_som(&previa.item));
+        let no_ar = motor.atual.as_ref().map(|f| f.item.nome());
+        let mut acao = None;
+        c::cartao(ui, Some(v.alerta()), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                c::icone(ui, Icone::Olho, 18.0, v.alerta());
+                c::subtitulo(ui, t(T::SoVoceVe));
+            });
+            let mut texto = tf(T::PreviaDe, &[("nome", &nome), ("som", &som)]);
+            if let Some(no_ar) = no_ar {
+                texto = format!("{texto} {}", tf(T::NoArAgora, &[("nome", &no_ar)]));
+            }
+            c::apoio(ui, &texto);
+            ui.horizontal_wrapped(|ui| {
+                if Botao::novo(t(T::TransmitirEsta))
+                    .cara(Cara::Primario)
+                    .mostrar(ui)
+                    .clicked()
+                {
+                    acao = Some(true);
+                }
+                if c::botao(ui, t(T::Cancelar)).clicked() {
+                    acao = Some(false);
                 }
             });
         });
-
-        // Sala de espera: quem pediu para entrar.
-        let pedidos = transmissao.pedidos();
-        let tem_lugar = transmissao.tem_lugar();
-        for pedido in &pedidos {
-            let reconhecimento = self.perfil.borrow().reconhecer(&pedido.pessoa);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("• {} quer assistir", pedido.pessoa.nome));
-                ui.monospace(&pedido.pessoa.resumo).on_hover_text(
-                    "Identidade de quem pediu. Se quiser ter certeza, peça para a pessoa ler a \
-                     identidade dela (em Configurações) e compare.",
+        let area = ui.available_rect_before_wrap();
+        match &previa.imagem {
+            Some(textura) => {
+                let imagem = encaixar(area.shrink(4.0), textura.resolution_vec2());
+                pintar_imagem(ui, textura, imagem, 255);
+                ui.painter().rect_stroke(
+                    imagem.expand(3.0),
+                    v.e.video.raio.min(40.0) as u8,
+                    Stroke::new(2.0, v.alerta()),
+                    StrokeKind::Outside,
                 );
-                let texto = texto_do_reconhecimento(&reconhecimento, &pedido.pessoa.nome);
-                if reconhecimento == Reconhecimento::NomeDeOutro {
-                    ui.colored_label(ui.visuals().warn_fg_color, texto);
-                } else {
-                    ui.weak(texto);
-                }
-                if ui
-                    .add_enabled(tem_lugar, egui::Button::new("Aceitar"))
-                    .on_disabled_hover_text(format!(
-                        "Já há {} pessoas assistindo.",
-                        stream_net::MAX_ESPECTADORES
-                    ))
+            }
+            None => no_meio(ui, area, t(T::EsperandoImagem)),
+        }
+        match acao {
+            Some(true) => motor.confirmar_previa(),
+            Some(false) => motor.cancelar_previa(),
+            None => {}
+        }
+    }
+
+    /// Linux com a tela inteira no ar: a prévia apareceria nela.
+    fn aviso_da_previa(&mut self, ctx: &egui::Context, motor: &mut Transmissor) {
+        let Some(item) = motor.avisar_da_previa.clone() else {
+            return;
+        };
+        let (_, fora) = c::dialogo(ctx, "aviso da previa", 440.0, |ui| {
+            c::subtitulo(ui, t(T::PreviaApareceria));
+            c::apoio(ui, t(T::PreviaApareceriaExplica));
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if Botao::novo(t(T::PausarEVer))
+                    .cara(Cara::Primario)
+                    .mostrar(ui)
                     .clicked()
                 {
-                    transmissao.aceitar(pedido.id);
-                    self.perfil.borrow_mut().lembrar(&pedido.pessoa);
+                    motor.definir_pausa(true);
+                    motor.abrir_previa(&item);
                 }
-                if ui.button("Recusar").clicked() {
-                    transmissao.recusar(pedido.id);
+                if c::botao(ui, t(T::VerMesmoAssim)).clicked() {
+                    motor.abrir_previa(&item);
+                }
+                if c::botao(ui, t(T::Cancelar)).clicked() {
+                    motor.cancelar_previa();
                 }
             });
+        });
+        if fora && motor.avisar_da_previa.is_some() {
+            motor.cancelar_previa();
         }
+    }
 
-        let espectadores = transmissao.espectadores();
-        self.medidas_espectadores
-            .retain(|(id, _)| espectadores.iter().any(|e| e.id == *id));
-        if espectadores.is_empty() && pedidos.is_empty() {
-            ui.weak(format!(
-                "Ninguém assistindo ainda (até {}). Em quem vai assistir: Assistir → cole o \
-                 convite → você aprova aqui.",
-                stream_net::MAX_ESPECTADORES
-            ));
-        }
-        let mut remover = None;
-        for espectador in &espectadores {
-            let taxa = match self
-                .medidas_espectadores
-                .iter_mut()
-                .find(|(id, _)| *id == espectador.id)
-            {
-                Some((_, medida)) => medida,
-                None => {
-                    self.medidas_espectadores
-                        .push((espectador.id, MedidaDeTaxa::default()));
-                    &mut self
-                        .medidas_espectadores
-                        .last_mut()
-                        .expect("acabou de entrar")
-                        .1
+    /// Pedidos para entrar, quem não conseguiu e quem está assistindo.
+    fn pessoas(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                self.pedidos(ui, motor);
+                self.falhas(ui, motor);
+                self.assistindo(ui, motor);
+            });
+    }
+
+    fn pedidos(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let v = atual();
+        let Some(sala) = &motor.sala else { return };
+        let tem_lugar = sala.tem_lugar();
+        for pedido in sala.pedidos() {
+            let reconhecimento = self.perfil.borrow().reconhecer(&pedido.pessoa);
+            let suspeito = reconhecimento == Reconhecimento::NomeDeOutro;
+            let nome = pedido.pessoa.nome.as_str();
+            c::cartao(ui, suspeito.then(|| v.alerta()), |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                c::subtitulo(ui, &tf(T::QuerAssistir, &[("nome", &nome)]));
+                let texto = texto_do_reconhecimento(&reconhecimento, nome);
+                if suspeito {
+                    c::alerta(ui, &texto);
+                } else {
+                    c::apoio(ui, &texto);
                 }
-            };
-            taxa.atualizar(espectador.quadros, espectador.bytes);
-            ui.horizontal(|ui| {
-                ui.label(texto_do_espectador(espectador, taxa))
-                    .on_hover_text(
-                        "O código de segurança tem que ser igual ao que aparece para quem \
-                         assiste. Se for diferente, alguém pode estar no meio da conexão.",
+                c::apoio(ui, &tf(T::Identidade, &[("codigo", &pedido.pessoa.resumo)]))
+                    .on_hover_text(t(T::IdentidadeExplica));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if Botao::novo(t(T::Aceitar))
+                        .cara(Cara::Primario)
+                        .ativo(tem_lugar)
+                        .mostrar(ui)
+                        .clicked()
+                    {
+                        sala.aceitar(pedido.id);
+                        self.perfil.borrow_mut().lembrar(&pedido.pessoa);
+                    }
+                    if c::botao(ui, t(T::Recusar)).clicked() {
+                        sala.recusar(pedido.id);
+                    }
+                });
+                if !tem_lugar {
+                    c::apoio(
+                        ui,
+                        &tf(T::SalaCheia, &[("n", &stream_net::MAX_ESPECTADORES)]),
                     );
-                if ui.small_button("Remover").clicked() {
-                    remover = Some(espectador.id);
                 }
             });
         }
-        if let Some(id) = remover {
-            transmissao.remover(id);
+    }
+
+    fn falhas(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let Some(sala) = &motor.sala else { return };
+        for falha in sala.falhas() {
+            ui.push_id(falha.id, |ui| {
+                if erros::cartao(ui, &falha.erro, Leitor::Transmite, Some(&falha.pessoa.nome)) {
+                    sala.dispensar_falha(falha.id);
+                }
+            });
         }
-        if encerrar {
-            self.encerrar_transmissao();
+    }
+
+    fn assistindo(&mut self, ui: &mut Ui, motor: &mut Transmissor) {
+        let v = atual();
+        let pessoas = motor
+            .sala
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.espectadores());
+        for e in &pessoas {
+            let taxa = {
+                let taxa = motor.taxa(e.id, e.quadros, e.bytes);
+                (taxa.quadros_por_segundo, taxa.bits_por_segundo)
+            };
+            let aberta = self.aberta == Some(e.id);
+            let estado = if !e.conectado {
+                Some((t(T::Conectando), v.apagado()))
+            } else if e.sem_sinal {
+                Some((t(T::SemSinal), v.alerta()))
+            } else {
+                None
+            };
+            let largura = ui.available_width();
+            let resposta = Botao::novo(&e.pessoa.nome)
+                .com_icone(Icone::Pessoa)
+                .cara(Cara::Leve)
+                .selecionado(aberta)
+                .a_esquerda()
+                .minimo(vec2(largura, ALTURA))
+                .mostrar(ui);
+            if resposta.clicked() {
+                self.aberta = (!aberta).then_some(e.id);
+            }
+            if let Some((texto, cor)) = estado {
+                c::letreiro(ui, texto, &v.e.text, v.e.text.tamanho - 1.0, cor);
+            }
+            if !aberta {
+                continue;
+            }
+            let Some(sala) = &motor.sala else { return };
+            c::cartao(ui, None, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if e.conectado {
+                    let mut partes = Vec::new();
+                    if let Some(versao) = &e.versao {
+                        partes.push(versao.resolucao.nome().to_string());
+                        partes.push(versao.codec.nome().to_string());
+                    }
+                    partes.push(tf(
+                        T::QuadrosPorSegundo,
+                        &[("n", &format!("{:.0}", taxa.0))],
+                    ));
+                    partes.push(megabits(taxa.1));
+                    c::apoio(ui, &partes.join(" · "));
+                }
+                c::apoio(ui, &tf(T::Identidade, &[("codigo", &e.pessoa.resumo)]))
+                    .on_hover_text(t(T::IdentidadeExplica));
+                if let Some(codigo) = &e.codigo_seguranca {
+                    c::apoio(ui, &tf(T::CodigoDeSeguranca, &[("codigo", codigo)]))
+                        .on_hover_text(t(T::CodigoExplica));
+                }
+                let mut permissao = e.permissao;
+                c::apoio(ui, t(T::PodeFazer));
+                if c::opcoes(
+                    ui,
+                    &mut permissao,
+                    &[
+                        (Permissao::SoAssistir, t(T::SoAssistir).into()),
+                        (Permissao::Apontar, t(T::DesenhoApontar).into()),
+                        (Permissao::Desenhar, t(T::Desenhar).into()),
+                    ],
+                ) {
+                    sala.definir_permissao(e.id, permissao);
+                    // Dar permissão a alguém já é pedir a interação.
+                    if permissao > Permissao::SoAssistir && !sala.interacao() && !motor.pausada {
+                        sala.definir_interacao(true);
+                    }
+                }
+                if Botao::novo(t(T::Remover))
+                    .cara(Cara::Perigo)
+                    .mostrar(ui)
+                    .clicked()
+                {
+                    sala.remover(e.id);
+                    self.aberta = None;
+                }
+            });
         }
     }
 }
 
-/// "conectado (descentralizado, 3 de 4 relays)", "servidor fora do ar: ..."
-pub fn texto_da_situacao(situacao: &SituacaoEncontro, modo: &str) -> String {
-    if situacao.conectados > 0 {
-        if situacao.total > 1 {
-            format!(
-                "{modo}: {} de {} relays conectados",
-                situacao.conectados, situacao.total
-            )
-        } else {
-            format!("{modo}: conectado")
-        }
-    } else if let Some(erro) = &situacao.erro {
-        format!("{modo}: sem conexão ({erro})")
+/// O cadeado que libera ou bloqueia, na hora, os desenhos de quem assiste.
+fn botao_de_interacao(ui: &mut Ui, sala: &stream_net::Transmissao) {
+    let ligada = sala.interacao();
+    let (icone, nome) = if ligada {
+        (Icone::Aberto, T::InteracaoLigada)
     } else {
-        format!("{modo}: conectando…")
+        (Icone::Cadeado, T::InteracaoBloqueada)
+    };
+    if Botao::icone(icone, t(nome))
+        .cara(if ligada { Cara::Primario } else { Cara::Leve })
+        .minimo(vec2(32.0, 32.0))
+        .mostrar(ui)
+        .clicked()
+    {
+        sala.definir_interacao(!ligada);
+    }
+    ui.separator();
+}
+
+pub fn nome_da_qualidade(r: Resolucao) -> &'static str {
+    match r {
+        Resolucao::P2160 => "4K",
+        outra => outra.nome(),
     }
 }
 
-fn nome_do_codec(codec: Option<CodecDeVideo>) -> &'static str {
-    codec.map_or("de vídeo", CodecDeVideo::nome)
+/// O ponto e "Ao vivo", ou "Pausada". Nunca segue as cores do tema da pessoa ao pé da letra:
+/// tem que dar para ver sempre.
+pub fn ao_vivo_na_tela(ui: &mut Ui, pausada: bool) {
+    let v = atual();
+    let (texto, cor) = if pausada {
+        (t(T::Pausada), v.alerta())
+    } else {
+        (t(T::AoVivo), v.vivo())
+    };
+    let (area, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter().circle_filled(area.center(), 4.5, cor);
+    let mut fonte = v.e.text.clone();
+    fonte.peso = 600;
+    let job = crate::visual::trabalho(texto, &fonte, 13.0, cor);
+    ui.add(egui::Label::new(job).extend());
 }
 
-fn texto_do_espectador(espectador: &Espectador, taxa: &MedidaDeTaxa) -> String {
-    let quem = format!(
-        "• {} ({})",
-        espectador.pessoa.nome, espectador.pessoa.resumo
+/// Título de um grupo da lista; com `aberto`, recolhe e abre. Devolve `true` no clique.
+fn cabecalho(ui: &mut Ui, nome: &str, aberto: Option<bool>) -> bool {
+    let v = atual();
+    let c = cor(v.e.sidebar.0.cor).gamma_multiply(0.65);
+    let sentido = if aberto.is_some() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (area, resposta) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), sentido);
+    let mut x = area.left() + 10.0;
+    if let Some(aberto) = aberto {
+        let seta = if aberto { Icone::Baixo } else { Icone::Direita };
+        icones::desenhar(
+            ui.painter(),
+            Rect::from_center_size(pos2(x + 5.0, area.center().y), Vec2::splat(12.0)),
+            seta,
+            c,
+        );
+        x += 16.0;
+        resposta
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, nome));
+    }
+    let mut fonte = v.e.sidebar.0.clone();
+    fonte.peso = 600;
+    let galera = ui
+        .painter()
+        .layout_job(crate::visual::trabalho(nome, &fonte, 11.5, c));
+    ui.painter()
+        .galley(pos2(x, area.center().y - galera.size().y / 2.0), galera, c);
+    resposta.clicked()
+}
+
+/// Texto no meio de uma área vazia.
+pub fn no_meio(ui: &mut Ui, area: Rect, texto: &str) {
+    let v = atual();
+    let mut job = crate::visual::trabalho(texto, &v.e.text, v.e.text.tamanho + 1.0, v.apagado());
+    job.wrap.max_width = (area.width() - 40.0).clamp(80.0, 420.0);
+    job.halign = Align::Center;
+    let galera = ui.painter().layout_job(job);
+    let em = pos2(area.center().x, area.center().y - galera.size().y / 2.0);
+    ui.painter().galley(em, galera, v.apagado());
+}
+
+/// Uma faixa com um aviso, sobre a imagem.
+pub fn etiqueta(ui: &Ui, imagem: Rect, texto: &str, c: egui::Color32) {
+    let v = atual();
+    let mut job = crate::visual::trabalho(texto, &v.e.text, v.e.text.tamanho, egui::Color32::WHITE);
+    job.wrap.max_width = (imagem.width() - 60.0).max(80.0);
+    let galera = ui.painter().layout_job(job);
+    let area = Rect::from_center_size(
+        pos2(
+            imagem.center().x,
+            imagem.top() + 16.0 + galera.size().y / 2.0 + 6.0,
+        ),
+        galera.size() + vec2(28.0, 14.0),
     );
-    if !espectador.conectado {
-        return format!("{quem} · abrindo a conexão direta…");
+    ui.painter()
+        .rect_filled(area, 10, egui::Color32::from_black_alpha(200));
+    ui.painter()
+        .rect_stroke(area, 10, Stroke::new(1.0, c), StrokeKind::Inside);
+    ui.painter()
+        .galley(area.min + vec2(14.0, 7.0), galera, egui::Color32::WHITE);
+}
+
+/// A imagem com os cantos e a borda do vídeo do tema.
+pub fn pintar_imagem(ui: &Ui, textura: &egui::TextureHandle, area: Rect, claro: u8) {
+    let v = atual();
+    let raio = v.e.video.raio.min(area.size().min_elem() / 2.0) as u8;
+    ui.painter().add(
+        egui::epaint::RectShape::filled(area, raio, egui::Color32::from_gray(claro)).with_texture(
+            textura.id(),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        ),
+    );
+    so_borda(ui.painter(), area, &v.e.video);
+}
+
+/// As escolhas de organização; servem ao botão "Organizar" e às Configurações.
+pub fn organizacao(ui: &mut Ui, o: &mut Organizacao) {
+    let com_icones = o.com_icones;
+    let mesmo = |a: &Organizacao, b: &Organizacao| {
+        (a.lista, a.opcoes_embaixo, a.pessoas) == (b.lista, b.opcoes_embaixo, b.pessoas)
+    };
+    let nomes = [T::OrgPadrao, T::OrgEspelhado, T::OrgTopo, T::OrgFoco];
+    ui.horizontal_wrapped(|ui| {
+        for (pronta, nome) in Organizacao::PRONTAS.iter().zip(nomes) {
+            if miniatura(ui, pronta, t(nome), mesmo(pronta, o)) {
+                *o = Organizacao {
+                    com_icones,
+                    ..*pronta
+                };
+            }
+        }
+    });
+    ui.add_space(6.0);
+    c::apoio(ui, t(T::OrgLista));
+    c::opcoes(
+        ui,
+        &mut o.lista,
+        &[
+            (LugarDaLista::Esquerda, t(T::Esquerda).into()),
+            (LugarDaLista::Direita, t(T::Direita).into()),
+            (LugarDaLista::Topo, t(T::EmCima).into()),
+            (LugarDaLista::Menu, t(T::NumMenu).into()),
+        ],
+    );
+    c::apoio(ui, t(T::OrgOpcoes));
+    c::opcoes(
+        ui,
+        &mut o.opcoes_embaixo,
+        &[(false, t(T::EmCima).into()), (true, t(T::Embaixo).into())],
+    );
+    c::apoio(ui, t(T::OrgPessoas));
+    c::opcoes(
+        ui,
+        &mut o.pessoas,
+        &[
+            (LugarDasPessoas::Esquerda, t(T::Esquerda).into()),
+            (LugarDasPessoas::Direita, t(T::Direita).into()),
+            (LugarDasPessoas::Baixo, t(T::Embaixo).into()),
+        ],
+    );
+    c::apoio(ui, t(T::OrgItens));
+    c::opcoes(
+        ui,
+        &mut o.com_icones,
+        &[
+            (true, t(T::IconeENome).into()),
+            (false, t(T::SoNome).into()),
+        ],
+    );
+}
+
+/// Desenho pequeno de uma organização. Devolve `true` no clique.
+fn miniatura(ui: &mut Ui, o: &Organizacao, nome: &str, marcada: bool) -> bool {
+    let v = atual();
+    let (area, resposta) = ui.allocate_exact_size(vec2(112.0, 88.0), Sense::click());
+    resposta
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, marcada, nome));
+    let p = ui.painter();
+    let quadro = Rect::from_min_size(area.min, vec2(112.0, 64.0));
+    p.rect_filled(quadro, 8, cor(v.botao()));
+    let traco = if marcada {
+        Stroke::new(2.0, v.texto())
+    } else {
+        Stroke::new(1.0, v.linha())
+    };
+    p.rect_stroke(quadro, 8, traco, StrokeKind::Inside);
+    // As mesmas contas da tela, numa escala pequena.
+    let grande = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 560.0));
+    let partes = dividir(grande, o, 196.0, true);
+    let menor = |r: Rect| {
+        let e = (quadro.size() - Vec2::splat(10.0)) / grande.size();
+        Rect::from_min_max(
+            quadro.min + Vec2::splat(5.0) + r.min.to_vec2() * e,
+            quadro.min + Vec2::splat(5.0) + r.max.to_vec2() * e,
+        )
+        .shrink(1.0)
+    };
+    for (parte, forte) in [
+        (partes.lista, 0.35),
+        (Some(partes.opcoes), 0.22),
+        (partes.pessoas, 0.35),
+        (Some(partes.video), 0.6),
+    ] {
+        if let Some(r) = parte {
+            p.rect_filled(menor(r), 2, v.apagado().gamma_multiply(forte));
+        }
     }
-    let codigo = espectador
-        .codigo_seguranca
-        .as_deref()
-        .map(|c| format!(" · código de segurança {c}"))
-        .unwrap_or_default();
-    let codec = espectador
-        .codec
-        .map(|c| format!(" · {}", c.nome()))
-        .unwrap_or_default();
-    format!(
-        "{quem} · assistindo, conexão direta e cifrada{codigo}{codec} · {:.0} quadros/s · {}",
-        taxa.quadros_por_segundo,
-        megabits(taxa.bits_por_segundo)
-    )
+    let galera = p.layout_job(crate::visual::trabalho(nome, &v.e.text, 12.0, v.texto()));
+    p.galley(
+        pos2(
+            area.center().x - galera.size().x / 2.0,
+            quadro.bottom() + 5.0,
+        ),
+        galera,
+        v.texto(),
+    );
+    resposta
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
-/// Quadros e bits por segundo a partir de totais, medidos a cada segundo.
-#[derive(Default)]
-pub struct MedidaDeTaxa {
-    ultima: Option<(Instant, u64, u64)>,
-    pub quadros_por_segundo: f64,
-    pub bits_por_segundo: f64,
-}
+#[cfg(test)]
+mod testes {
+    use super::*;
 
-impl MedidaDeTaxa {
-    pub fn atualizar(&mut self, quadros: u64, bytes: u64) {
-        let agora = Instant::now();
-        match self.ultima {
-            None => self.ultima = Some((agora, quadros, bytes)),
-            Some((antes, q, b)) => {
-                let passou = agora.duration_since(antes).as_secs_f64();
-                if passou >= 1.0 {
-                    self.quadros_por_segundo = quadros.saturating_sub(q) as f64 / passou;
-                    self.bits_por_segundo = bytes.saturating_sub(b) as f64 * 8.0 / passou;
-                    self.ultima = Some((agora, quadros, bytes));
+    #[test]
+    fn as_partes_nao_se_sobrepoem() {
+        for largura in [500.0, 800.0, 1600.0] {
+            let area = Rect::from_min_size(pos2(28.0, 100.0), vec2(largura, 560.0));
+            for lista in [
+                LugarDaLista::Esquerda,
+                LugarDaLista::Direita,
+                LugarDaLista::Topo,
+                LugarDaLista::Menu,
+            ] {
+                for pessoas in [
+                    LugarDasPessoas::Esquerda,
+                    LugarDasPessoas::Direita,
+                    LugarDasPessoas::Baixo,
+                ] {
+                    for opcoes_embaixo in [false, true] {
+                        let o = Organizacao {
+                            lista,
+                            opcoes_embaixo,
+                            pessoas,
+                            com_icones: true,
+                        };
+                        let p = dividir(area, &o, 196.0, true);
+                        let todas: Vec<Rect> = [p.lista, p.pessoas]
+                            .into_iter()
+                            .flatten()
+                            .chain([p.opcoes, p.video])
+                            .collect();
+                        let soma: f32 = todas.iter().map(|r| r.area()).sum();
+                        assert!((soma - area.area()).abs() < 1.0, "{o:?}");
+                        assert!(p.video.width() > 100.0 && p.video.height() > 100.0, "{o:?}");
+                        for r in &todas {
+                            assert!(area.expand(0.1).contains_rect(*r), "{o:?}");
+                        }
+                    }
                 }
             }
         }
-    }
-}
-
-fn travar<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// "8,7 Mb/s" ou "950 kb/s".
-pub fn megabits(bits_por_segundo: f64) -> String {
-    if bits_por_segundo >= 1_000_000.0 {
-        format!("{:.1} Mb/s", bits_por_segundo / 1_000_000.0).replace('.', ",")
-    } else {
-        format!("{:.0} kb/s", bits_por_segundo / 1000.0)
-    }
-}
-
-/// Próximo nome livre em Vídeos\Stream: "teste-1.mp4", "teste-2.mp4"...
-fn proximo_arquivo_de_teste() -> std::io::Result<PathBuf> {
-    let base = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let pasta = base.join("Videos").join("Stream");
-    std::fs::create_dir_all(&pasta)?;
-    let mut n = 1;
-    loop {
-        let caminho = pasta.join(format!("teste-{n}.mp4"));
-        if !caminho.exists() {
-            return Ok(caminho);
-        }
-        n += 1;
-    }
-}
-
-/// Abre a pasta do arquivo (no Windows e no Mac, com o arquivo selecionado).
-fn abrir_pasta_com(caminho: &std::path::Path) {
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", caminho.display()))
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open")
-        .arg("-R")
-        .arg(caminho)
-        .spawn();
-    #[cfg(not(any(windows, target_os = "macos")))]
-    if let Some(pasta) = caminho.parent() {
-        let _ = std::process::Command::new("xdg-open").arg(pasta).spawn();
-    }
-}
-
-/// "a janela fechou" → "A janela fechou."
-fn primeira_maiuscula(texto: &str) -> String {
-    let mut letras = texto.chars();
-    match letras.next() {
-        Some(p) => p.to_uppercase().chain(letras).collect::<String>() + ".",
-        None => String::new(),
-    }
-}
-
-/// Quadros e bits por segundo que saem do encoder.
-type MedidaDoEncoder = MedidaDeTaxa;
-
-/// Conta os quadros mostrados no último segundo.
-#[derive(Default)]
-pub struct Medidor {
-    marcas: Vec<Instant>,
-}
-
-impl Medidor {
-    pub fn contar(&mut self) {
-        let agora = Instant::now();
-        self.marcas.push(agora);
-        self.marcas
-            .retain(|t| agora.duration_since(*t) <= Duration::from_secs(1));
-    }
-
-    pub fn por_segundo(&self) -> f32 {
-        // Se a imagem parou (tela sem mudanças), a conta cai para zero.
-        self.marcas
-            .iter()
-            .filter(|t| t.elapsed() <= Duration::from_secs(1))
-            .count() as f32
     }
 }

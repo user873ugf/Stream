@@ -5,8 +5,11 @@
 //! - `identidade.chave`: a chave secreta da identidade (nunca sai do PC);
 //! - `conhecidos.json`: pessoas já aceitas ou já assistidas (nome e identidade pública).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::chave::{self, AvisoDaChave};
+use crate::sons::Sons;
+use crate::textos::{Idioma, T, t, tf};
 use serde::{Deserialize, Serialize};
 use stream_net::{ConfigConexao, Encontro, Identidade, Pessoa, RELAYS_PADRAO, SERVIDOR_PADRAO};
 
@@ -22,15 +25,161 @@ pub enum Modo {
     ServidorProprio,
 }
 
+/// Onde fica a lista do que transmitir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LugarDaLista {
+    Esquerda,
+    Direita,
+    Topo,
+    Menu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LugarDasPessoas {
+    Esquerda,
+    Direita,
+    Baixo,
+}
+
+/// Como as partes da tela Transmitir se arrumam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Organizacao {
+    pub lista: LugarDaLista,
+    pub opcoes_embaixo: bool,
+    pub pessoas: LugarDasPessoas,
+    pub com_icones: bool,
+}
+
+impl Default for Organizacao {
+    fn default() -> Self {
+        Self::PRONTAS[0]
+    }
+}
+
+impl Organizacao {
+    const fn nova(lista: LugarDaLista, opcoes_embaixo: bool, pessoas: LugarDasPessoas) -> Self {
+        Self {
+            lista,
+            opcoes_embaixo,
+            pessoas,
+            com_icones: true,
+        }
+    }
+
+    /// Padrão, Espelhado, Lista no topo e Foco no vídeo.
+    pub const PRONTAS: [Self; 4] = [
+        Self::nova(LugarDaLista::Esquerda, false, LugarDasPessoas::Direita),
+        Self::nova(LugarDaLista::Direita, false, LugarDasPessoas::Esquerda),
+        Self::nova(LugarDaLista::Topo, true, LugarDasPessoas::Direita),
+        Self::nova(LugarDaLista::Menu, true, LugarDasPessoas::Baixo),
+    ];
+}
+
+/// Canto da tela onde um overlay fica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Canto {
+    CimaEsquerda,
+    CimaMeio,
+    CimaDireita,
+    BaixoEsquerda,
+    BaixoMeio,
+    BaixoDireita,
+}
+
+/// Aparência de um overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlay {
+    pub ligado: bool,
+    pub canto: Canto,
+    /// Tamanho das letras, em pontos (10 a 32).
+    pub tamanho: u8,
+    /// Opacidade do fundo, em %.
+    pub opacidade: u8,
+    /// `#rrggbb`; vazio segue o tema.
+    pub cor_do_texto: String,
+    pub cor_do_fundo: String,
+    /// Família da letra; vazio segue o tema.
+    pub fonte: String,
+    /// Segundos na tela depois de cada mudança; 0 é sempre visível.
+    pub segundos: u8,
+}
+
+impl Default for Overlay {
+    fn default() -> Self {
+        Self {
+            ligado: false,
+            canto: Canto::CimaEsquerda,
+            tamanho: 14,
+            opacidade: 75,
+            cor_do_texto: String::new(),
+            cor_do_fundo: String::new(),
+            fonte: String::new(),
+            segundos: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overlays {
+    pub ligados: bool,
+    pub quem: Overlay,
+    pub avisos: Overlay,
+    pub estado: Overlay,
+    /// Atalho para esconder todos (Ctrl+Shift+O).
+    pub atalho: bool,
+}
+
+impl Default for Overlays {
+    fn default() -> Self {
+        let ligado = Overlay {
+            ligado: true,
+            ..Overlay::default()
+        };
+        Self {
+            ligados: false,
+            quem: ligado.clone(),
+            avisos: Overlay {
+                canto: Canto::BaixoDireita,
+                segundos: 5,
+                ..ligado.clone()
+            },
+            estado: Overlay {
+                canto: Canto::CimaDireita,
+                ..ligado
+            },
+            atalho: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Configuracoes {
     /// Nome mostrado para a outra ponta.
     pub nome: String,
+    /// `None`: o do sistema.
+    pub idioma: Option<Idioma>,
+    /// Tema em uso: o nome de um pronto ou `meu:` e o nome do arquivo.
+    pub tema: String,
+    pub organizacao: Organizacao,
+    pub sons: Sons,
+    pub overlays: Overlays,
     pub modo: Modo,
     pub servidor_proprio: String,
     pub relays: Vec<String>,
     pub usar_stun: bool,
+    /// Pedir ao roteador para abrir uma porta (UPnP, NAT-PMP ou PCP) durante a transmissão.
+    pub abrir_porta: bool,
+    /// Mostrar uma prévia só para quem transmite antes de trocar o que está no ar.
+    pub previa_privada: bool,
+    /// Já contou que o X deixa a transmissão no ícone da barra.
+    pub avisou_do_icone: bool,
     /// Ganho do som enviado, em % (100 a 500).
     pub ganho_do_som: u16,
     /// Volume de quem assiste, em % (0 a 500).
@@ -48,10 +197,18 @@ impl Default for Configuracoes {
             .unwrap_or_default();
         Self {
             nome,
+            idioma: None,
+            tema: "escuro".into(),
+            organizacao: Organizacao::default(),
+            sons: Sons::default(),
+            overlays: Overlays::default(),
             modo: Modo::Descentralizado,
             servidor_proprio: String::new(),
             relays: RELAYS_PADRAO.iter().map(|r| r.to_string()).collect(),
             usar_stun: true,
+            abrir_porta: true,
+            previa_privada: true,
+            avisou_do_icone: false,
             ganho_do_som: 100,
             volume_ao_assistir: 100,
             esconder_da_captura: true,
@@ -78,12 +235,12 @@ impl Configuracoes {
     /// Nome do modo para a tela.
     pub fn descricao_do_modo(&self) -> String {
         match self.modo {
-            Modo::Descentralizado => "descentralizado (Nostr)".into(),
-            Modo::ServidorPadrao => "servidor padrão do Stream".into(),
-            Modo::ServidorProprio if self.servidor_proprio.trim().is_empty() => {
-                "servidor próprio (sem endereço)".into()
-            }
-            Modo::ServidorProprio => format!("servidor {}", self.servidor_proprio.trim()),
+            Modo::Descentralizado => t(T::ModoDescentralizado).into(),
+            Modo::ServidorPadrao => t(T::ModoPadrao).into(),
+            Modo::ServidorProprio => match self.servidor_proprio.trim() {
+                "" => t(T::ModoProprio).into(),
+                endereco => format!("{} ({endereco})", t(T::ModoProprio)),
+            },
         }
     }
 }
@@ -113,8 +270,36 @@ pub struct Perfil {
     pub configuracoes: Configuracoes,
     pub identidade: Identidade,
     pub conhecidos: Vec<Conhecido>,
-    /// Problema ao ler ou gravar os arquivos (mostrado nas Configurações).
-    pub aviso: Option<String>,
+    /// Problema com a chave da identidade.
+    pub aviso_da_chave: Option<AvisoDaChave>,
+    /// Problema ao ler ou gravar os outros arquivos.
+    pub aviso: Option<AvisoDoPerfil>,
+}
+
+/// O que deu errado com os arquivos do perfil.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AvisoDoPerfil {
+    SemPasta,
+    NaoGravou {
+        arquivo: String,
+        erro: String,
+    },
+    /// O arquivo não abriu e ganhou outro nome; vale o padrão.
+    Estragado {
+        arquivo: String,
+    },
+}
+
+impl AvisoDoPerfil {
+    pub fn texto(&self) -> String {
+        match self {
+            AvisoDoPerfil::SemPasta => t(T::PerfilSemPasta).into(),
+            AvisoDoPerfil::NaoGravou { arquivo, erro } => {
+                tf(T::PerfilNaoGravou, &[("arquivo", arquivo), ("erro", erro)])
+            }
+            AvisoDoPerfil::Estragado { arquivo } => tf(T::PerfilEstragado, &[("arquivo", arquivo)]),
+        }
+    }
 }
 
 /// Pasta do Stream nas configurações do usuário (no Windows, `%APPDATA%\\Stream`).
@@ -135,16 +320,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn de_hex_32(texto: &str) -> Option<[u8; 32]> {
-    let texto = texto.trim();
-    if texto.len() != 64 {
-        return None;
-    }
-    let mut bytes = [0u8; 32];
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b = u8::from_str_radix(texto.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(bytes)
+/// Lê um arquivo do perfil. O que não abre ganha outro nome, para não ser apagado por cima.
+fn ler<V: Default + for<'a> Deserialize<'a>>(
+    pasta: &Path,
+    nome: &str,
+    aviso: &mut Option<AvisoDoPerfil>,
+) -> V {
+    let caminho = pasta.join(nome);
+    let Ok(dados) = std::fs::read(&caminho) else {
+        return V::default();
+    };
+    serde_json::from_slice(&dados).unwrap_or_else(|_| {
+        chave::guardar_estragado(&caminho);
+        *aviso = Some(AvisoDoPerfil::Estragado {
+            arquivo: nome.into(),
+        });
+        V::default()
+    })
 }
 
 impl Perfil {
@@ -155,38 +347,20 @@ impl Perfil {
                 configuracoes: Configuracoes::default(),
                 identidade: Identidade::nova(),
                 conhecidos: Vec::new(),
-                aviso: Some("não achei a pasta de configurações; nada será guardado".into()),
+                aviso_da_chave: None,
+                aviso: Some(AvisoDoPerfil::SemPasta),
             };
         };
         let mut aviso = None;
-        let configuracoes = std::fs::read_to_string(pasta.join("configuracoes.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        let conhecidos = std::fs::read_to_string(pasta.join("conhecidos.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        let arquivo = pasta.join("identidade.chave");
-        let identidade = match std::fs::read_to_string(&arquivo)
-            .ok()
-            .and_then(|t| de_hex_32(&t))
-        {
-            Some(bytes) => Identidade::de_bytes(bytes),
-            None => {
-                let nova = Identidade::nova();
-                let gravou = std::fs::create_dir_all(&pasta)
-                    .and_then(|()| std::fs::write(&arquivo, hex(&nova.para_bytes())));
-                if let Err(e) = gravou {
-                    aviso = Some(format!("não deu para guardar a identidade: {e}"));
-                }
-                nova
-            }
-        };
+        let mut configuracoes: Configuracoes = ler(&pasta, "configuracoes.json", &mut aviso);
+        configuracoes.nome = stream_net::limpar_nome(&configuracoes.nome);
+        let conhecidos = ler(&pasta, "conhecidos.json", &mut aviso);
+        let (identidade, aviso_da_chave) = chave::carregar(&pasta);
         Self {
             configuracoes,
             identidade,
             conhecidos,
+            aviso_da_chave,
             aviso,
         }
     }
@@ -202,14 +376,21 @@ impl Perfil {
     }
 
     fn gravar(&mut self, nome: &str, texto: &str) {
+        // Os testes não mexem no perfil de verdade.
+        if cfg!(test) {
+            return;
+        }
         let Some(pasta) = pasta() else {
             return;
         };
-        let resultado =
-            std::fs::create_dir_all(&pasta).and_then(|()| std::fs::write(pasta.join(nome), texto));
-        self.aviso = resultado
-            .err()
-            .map(|e| format!("não deu para guardar {nome}: {e}"));
+        let resultado = std::fs::create_dir_all(&pasta)
+            .and_then(|()| chave::gravar(&pasta.join(nome), texto.as_bytes(), true));
+        if let Err(e) = resultado {
+            self.aviso = Some(AvisoDoPerfil::NaoGravou {
+                arquivo: nome.into(),
+                erro: e.to_string(),
+            });
+        }
     }
 
     /// O que os dois lados da rede precisam para conectar.
@@ -219,6 +400,7 @@ impl Perfil {
             identidade: self.identidade.clone(),
             nome: self.configuracoes.nome.clone(),
             usar_stun: self.configuracoes.usar_stun,
+            abrir_porta: self.configuracoes.abrir_porta,
             // Cada tela preenche: codificar (transmitir) ou decodificar (assistir).
             codecs: Vec::new(),
         }
@@ -234,7 +416,7 @@ impl Perfil {
         if self
             .conhecidos
             .iter()
-            .any(|c| c.nome.eq_ignore_ascii_case(&pessoa.nome))
+            .any(|c| stream_net::mesmo_nome(&c.nome, &pessoa.nome))
         {
             Reconhecimento::NomeDeOutro
         } else {
@@ -267,19 +449,24 @@ impl Perfil {
     }
 }
 
-/// Texto curto sobre a pessoa: "conhecida", "primeira vez"...
+/// O que contar sobre a chave da identidade.
+pub fn aviso_da_chave(aviso: &AvisoDaChave) -> String {
+    match aviso {
+        AvisoDaChave::Trocada { copia } => tf(T::ChaveTrocada, &[("arquivo", &copia.display())]),
+        AvisoDaChave::Trancada => t(T::ChaveTrancada).into(),
+        AvisoDaChave::NaoGravou(erro) => tf(T::ChaveNaoGravou, &[("erro", erro)]),
+    }
+}
+
+/// Texto curto sobre a pessoa: "já conhecido", "primeira vez"...
 pub fn texto_do_reconhecimento(r: &Reconhecimento, nome_atual: &str) -> String {
     match r {
         Reconhecimento::Conhecido { nome_salvo } if nome_salvo == nome_atual => {
-            "já conhecida".into()
+            t(T::JaConhecido).into()
         }
-        Reconhecimento::Conhecido { nome_salvo } => {
-            format!("já conhecida, antes como \"{nome_salvo}\"")
-        }
-        Reconhecimento::Novo => "primeira vez".into(),
-        Reconhecimento::NomeDeOutro => {
-            "⚠ mesmo nome de alguém conhecido, mas outra identidade: confirme com a pessoa".into()
-        }
+        Reconhecimento::Conhecido { nome_salvo } => tf(T::JaConhecidoComo, &[("nome", nome_salvo)]),
+        Reconhecimento::Novo => t(T::PrimeiraVez).into(),
+        Reconhecimento::NomeDeOutro => t(T::NomeDeOutro).into(),
     }
 }
 
@@ -305,6 +492,7 @@ mod testes {
                 identidade: hex(&[1; 32]),
                 resumo: "x".into(),
             }],
+            aviso_da_chave: None,
             aviso: None,
         };
         assert!(matches!(
@@ -329,13 +517,6 @@ mod testes {
             perfil.reconhecer(&pessoa("Bia", [3; 32])),
             Reconhecimento::Conhecido { .. }
         ));
-    }
-
-    #[test]
-    fn hex_ida_e_volta() {
-        let bytes = [0xABu8; 32];
-        assert_eq!(de_hex_32(&hex(&bytes)), Some(bytes));
-        assert_eq!(de_hex_32("zz"), None);
     }
 
     #[test]

@@ -240,6 +240,15 @@ pub fn esconder_da_captura(janela: isize, esconder: bool) -> Result<JanelaNaCapt
     sistema::esconder_da_captura(janela, esconder)
 }
 
+/// Esconde da captura as janelas deste programa com este título (os overlays, que não têm um
+/// identificador à mão). Só faz algo no Windows: no macOS a captura já deixa o Stream de fora.
+pub fn esconder_janelas_com_titulo(titulo: &str) {
+    #[cfg(windows)]
+    sistema::esconder_janelas_com_titulo(titulo);
+    #[cfg(not(windows))]
+    let _ = titulo;
+}
+
 /// O que aconteceu com a borda amarela que o Windows desenha em volta do que é capturado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Borda {

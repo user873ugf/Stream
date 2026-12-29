@@ -57,7 +57,7 @@ mod outros;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
-pub use avisos::Avisador;
+pub use avisos::{Amostras, Avisador, ErroDoSom, MAXIMO_BYTES, Pronto, ler_arquivo};
 use empacotador::Empacotador;
 pub use ganho::{GANHO_MAXIMO, LIMIAR, Limitador};
 use sincronia::{Fila, Sincronia, amostra_de};

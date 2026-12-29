@@ -54,13 +54,13 @@ use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInte
 use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use ::windows::Win32::UI::Shell::ExtractIconExW;
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GCLP_HICON, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW,
-    GetIconInfo, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    HICON, ICON_BIG, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    WDA_MONITOR, WDA_NONE, WM_GETICON, WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumWindows, FindWindowExW, GCLP_HICON, GWL_EXSTYLE, GetClassLongPtrW,
+    GetClassNameW, GetIconInfo, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, ICON_BIG, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
+    MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_GETICON, WS_EX_TOOLWINDOW,
 };
-use ::windows::core::{BOOL, HSTRING, Interface, PWSTR};
+use ::windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use stream_core::nome_amigavel;
 
 use crate::{
@@ -119,6 +119,24 @@ pub fn esconder_da_captura(janela: isize, esconder: bool) -> Result<JanelaNaCapt
     // SAFETY: como acima.
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_MONITOR)? };
     Ok(JanelaNaCaptura::Preta)
+}
+
+pub fn esconder_janelas_com_titulo(titulo: &str) {
+    let titulo = HSTRING::from(titulo);
+    let mut anterior = None;
+    // Um limite, para nunca ficar preso se as janelas mudarem durante a busca.
+    for _ in 0..32 {
+        // SAFETY: o texto vive durante a chamada; as janelas são só identificadores.
+        let achada = unsafe { FindWindowExW(None, anterior, PCWSTR::null(), &titulo) };
+        let Ok(janela) = achada else { return };
+        let mut processo = 0;
+        // SAFETY: escreve num u32 nosso.
+        unsafe { GetWindowThreadProcessId(janela, Some(&mut processo)) };
+        if processo == std::process::id() {
+            let _ = esconder_da_captura(janela.0 as isize, true);
+        }
+        anterior = Some(janela);
+    }
 }
 
 /// Windows 10 versão 2004 (build 19041) ou mais novo: o contrato de API universal 10 chegou nele.
