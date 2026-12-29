@@ -159,7 +159,6 @@ impl GravadorSistema {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::CodecDeVideo;
 
     #[test]
     fn grava_um_mp4_que_pode_ser_lido_de_volta() {
