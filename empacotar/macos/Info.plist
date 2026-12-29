@@ -10,6 +10,10 @@
     <string>app.stream.desktop</string>
     <key>CFBundleExecutable</key>
     <string>stream</string>
+    <key>CFBundleIconFile</key>
+    <string>Stream</string>
+    <key>CFBundleIconName</key>
+    <string>Stream</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

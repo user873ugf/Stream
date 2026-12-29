@@ -249,6 +249,21 @@ pub fn esconder_janelas_com_titulo(titulo: &str) {
     let _ = titulo;
 }
 
+/// Troca o ícone de uma janela do próprio app, o que a barra de tarefas mostra. `desenhar` recebe o
+/// lado em pixels e devolve a imagem em RGBA; é chamado uma vez para cada tamanho que o Windows usa.
+#[cfg(windows)]
+pub fn definir_icone_da_janela(janela: isize, desenhar: impl Fn(u32) -> Vec<u8>) {
+    sistema::definir_icone_da_janela(janela, desenhar);
+}
+
+/// Lado, em pixels, dos ícones perto do relógio. `None` onde a barra ajusta qualquer tamanho.
+pub fn lado_do_icone_pequeno() -> Option<u32> {
+    #[cfg(windows)]
+    return Some(sistema::lado_do_icone_pequeno());
+    #[cfg(not(windows))]
+    None
+}
+
 /// O que aconteceu com a borda amarela que o Windows desenha em volta do que é capturado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Borda {

@@ -21,7 +21,7 @@ use crate::arquivos;
 use crate::editor::escolher_cor;
 use crate::erros;
 use crate::overlays::{Overlays, Quadro, Qual, posicao};
-use crate::perfil::{Canto, Modo, Overlay, Perfil};
+use crate::perfil::{Canto, CorDoIcone, Modo, Overlay, Perfil};
 use crate::sons::{self, Aviso, Escolha, Tocador};
 use crate::temas::{self, Aberto};
 use crate::textos::{Idioma, T, definir_idioma, t, tf};
@@ -297,6 +297,28 @@ impl Configuracoes {
             }
         });
         c::apoio(ui, t(T::TemaDeSocorro));
+        // No macOS quem pinta o ícone é o sistema.
+        if !cfg!(target_os = "macos") {
+            self.cor_do_icone(ui);
+        }
+    }
+
+    fn cor_do_icone(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        c::texto(ui, t(T::CorDoIcone));
+        c::apoio(ui, t(T::CorDoIconeExplica));
+        let mudou = c::opcoes(
+            ui,
+            &mut self.perfil.borrow_mut().configuracoes.cor_do_icone,
+            &[
+                (CorDoIcone::Automatica, t(T::Automatico).to_string()),
+                (CorDoIcone::Branca, t(T::IconeBranco).into()),
+                (CorDoIcone::Preta, t(T::IconePreto).into()),
+            ],
+        );
+        if mudou {
+            self.salvar();
+        }
     }
 
     fn organizacao(&mut self, ui: &mut Ui) {

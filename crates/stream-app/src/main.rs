@@ -10,11 +10,13 @@ mod barra;
 mod botoes;
 mod chave;
 mod configuracoes;
+mod cor_da_barra;
 mod desenho;
 mod editor;
 mod erros;
 mod icone_da_barra;
 mod lista;
+mod marca;
 mod medidas;
 mod overlays;
 mod perfil;
@@ -83,6 +85,8 @@ fn main() -> eframe::Result {
     let janela = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("stream")
+        // Vazio, para o eframe não pôr o ícone do egui: quem cuida do ícone é o `App`.
+        .with_icon(egui::IconData::default())
         .with_inner_size(TAMANHO_INICIAL_DA_JANELA)
         .with_min_inner_size(TAMANHO_MINIMO_DA_JANELA)
         // Os overlays são transparentes, e o egui decide isso pela janela principal. Ela mesma é

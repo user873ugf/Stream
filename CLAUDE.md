@@ -59,6 +59,11 @@
   é dado, nunca código: `stream-tema` lê as duas linguagens com limites de tamanho e listas fechadas de
   propriedades e ações. Pausar, encerrar, sair, aceitar, recusar e remover são protegidos. O editor é desenhado com
   o tema padrão. Saídas de emergência: `--tema-padrao` e Ctrl+Shift+T.
+- Ícone: `marca.rs` calcula o desenho (medidas da imagem que o usuário mandou, 512 × 512); não há imagem no código.
+  Mudou o desenho, rode `cargo run -p stream-app --example gerar_icones` e ajuste os dois SVG de `empacotar/`.
+  `cor_da_barra.rs` acompanha a barra do sistema (Windows: `SystemUsesLightTheme`; Linux: portal; macOS: imagem
+  modelo na barra de menus e `Stream.icon` no Dock). O ícone da janela no Windows vai por
+  `stream_capture::definir_icone_da_janela`, porque o winit/egui só troca o pequeno depois de aberta.
 - Sons de aviso (`sons.rs` + `stream-audio/src/avisos.rs`): tocam só localmente. Onde a captura do PC inteiro não
   consegue deixar o Stream de fora (Linux, Windows antigo), ficam mudos durante essa captura.
 - Overlays (`overlays/`): viewports transparentes no Windows, macOS e X11; `wayland.rs` usa layer-shell numa
