@@ -3,7 +3,7 @@
 - App desktop nativo em Rust (egui/eframe sobre wgpu). Sem Electron, sem webview.
 - Interface, mensagens de commit e documentação em português do Brasil.
 - Cada fase em um branch próprio com pull request para revisão; uma mudança = um commit.
-- Workspace Cargo em `crates/`: `stream-app` (interface), `stream-core` (lógica sem interface) e
+- Workspace Cargo em `crates/`: `stream-app` (interface), `stream-tema` (temas), `stream-core` (partes comuns) e
   `stream-capture` (captura de tela: `listar_fontes`, `Captura::iniciar`, `ultimo_quadro`; um módulo por
   sistema: `win.rs` com Windows Graphics Capture, `linux/` com GStreamer, `mac.rs` com ScreenCaptureKit e
   `outros.rs` respondendo "não suportado").
@@ -12,7 +12,7 @@
 - A captura no Windows mantém o MTA do COM vivo (`CoIncrementMTAUsage`); sem isso o app cai ao parar uma captura.
 - A janela do app é excluída de qualquer captura (`esconder_da_captura(hwnd, esconder)`, `WDA_EXCLUDEFROMCAPTURE`;
   antes do Windows 10 2004 cai para `WDA_MONITOR`, janela preta). É a opção "Esconder o Stream da captura de tela"
-  (`Configuracoes::esconder_da_captura`, padrão ligada), aplicada pela `TelaInicial` quando muda.
+  (`Configuracoes::esconder_da_captura`, padrão ligada), aplicada pelo app quando muda.
 - Borda amarela do WGC: `Opcoes::mostrar_borda` (opção "Mostrar borda amarela durante a transmissão", padrão
   ligada). Desligar pede `GraphicsCaptureAccess::RequestAccessAsync(Borderless)` e usa `IsBorderRequired = false`,
   que só existe no Windows 11 / build 20348+ (`borda_pode_ser_desligada`); `Captura::borda()` diz o que aconteceu.
@@ -23,7 +23,7 @@
   os pacotes sem recodificar. O dispositivo D3D11 é o da captura (suporte a vídeo + proteção multithread).
 - `stream-encode` também tem `Painel::pedir_quadro_chave()` (CODECAPI_AVEncVideoForceKeyFrame).
 - `stream-net` (sem `unsafe`): WebRTC com o `str0m` (sans I/O, cripto `rust-crypto`, sem OpenSSL; o certificado usa
-  aws-lc). Encontro em `encontro/`: `Convite` (16 caracteres Crockford, Argon2id → sala SHA-256 + chave da sala),
+  aws-lc). Encontro em `encontro/`: `Convite` (32 caracteres Crockford: segredo + resumo da identidade de quem transmite, que quem assiste confere; Argon2id → sala SHA-256 + chave da sala),
   `cripto` (envelope XChaCha20-Poly1305 com a chave da sala; cada mensagem é JSON assinado pela `Identidade`
   Ed25519; oferta/resposta SDP cifradas de novo com X25519 efêmero do par), `protocolo` (Pedido → NaFila → Aceito →
   Resposta, Recusado, Saiu, Encerrada; quem assiste repete o pedido a cada 4 s) e o `Canal` da sala sobre
@@ -32,15 +32,39 @@
   tipo 25763 com etiqueta `t` = sala, chave Nostr descartável, BIP-340 com `k256`). TLS dos relays com rustls
   (provedor aws-lc instalado em `ws::conectar`). Quem transmite (`Transmissao`, thread `Anfitriao`) faz a oferta
   (SendOnly) só depois de `aceitar`; quem assiste (`Recepcao`) responde. `stun.rs` adiciona candidatos server
-  reflexive (Google/Cloudflare; `ConfigConexao::usar_stun`); sem TURN. Cada sessão é uma thread que dorme numa fila
+  reflexive (Google/Cloudflare, com DNS público de reserva se o do sistema falhar; `ConfigConexao::usar_stun`); `placas.rs`
+  escolhe os IPs locais (IPv4, IPv6, VPN); `porta.rs` pede a porta ao roteador (UPnP/NAT-PMP/PCP,
+  `abrir_porta`); sem TURN (tarefa futura). Cada sessão é uma thread que dorme numa fila
   única (`Entrada`); um socket UDP por IP local. `Emissor::enviar` nunca bloqueia o encoder. Código de segurança =
   FNV das duas impressões DTLS. Testes ponta a ponta em `crates/stream-net/tests` (servidor no próprio teste;
   `internet.rs` é `#[ignore]` e usa relays reais).
+- `stream-net`, dentro da conexão: canal de dados `avisos` (`avisos.rs`, JSON de até 16 kB, avisos desconhecidos são
+  ignorados): sinal de vida a cada 1 s, pessoas, pausa, resolução, permissão e desenho. `erros.rs`: `Causa` com
+  código, lado e fim normal ou não; o app só escreve o texto. `qualidade.rs` (`Regente`, sem relógio próprio: recebe
+  `agora`): BWE do str0m → taxa e resolução por pessoa, no máximo `MAX_VERSOES` = 2. Encerrar usa `Rtc::close()`
+  e avisa antes; não voltar para `disconnect()`, que deixa o outro lado esperando ~20 s. Permissões de desenho são
+  conferidas em quem transmite, nunca só em quem desenha.
 - `stream-signal`: servidor de encontro (lib + bin, tungstenite síncrono, uma thread por conexão, salas em memória,
-  limites contra abuso). Protocolo em `crates/stream-signal/PROTOCOLO.md`; mudou o protocolo, atualize o documento.
-- `stream-app`: `perfil.rs` guarda configurações (modo de encontro, servidor próprio, relays, STUN, nome), a
-  identidade (`identidade.chave`) e os conhecidos em `%APPDATA%\Stream`; `Rc<RefCell<Perfil>>` é passado às telas.
-  `SERVIDOR_PADRAO` (stream-net) está vazio até existir um servidor público; a opção fica desligada.
+  `Limites` contra abuso, prazo total por leitura em `ComPrazo`). Protocolo em `crates/stream-signal/PROTOCOLO.md`;
+  mudou o protocolo, atualize o documento.
+- `stream-app`: `app.rs` tem a tela aberta e o que roda na `App::logic`, que continua com a janela minimizada ou
+  escondida (transmissão, sons, ícone, overlays); `ui()` não roda nesse caso, então nada importante pode depender
+  dela. `transmissor.rs` é o motor de quem transmite, sem desenho; `transmitir.rs` e `assistir.rs` são as telas.
+  `perfil.rs` guarda configurações, conhecidos, temas e sons na pasta `Stream` do sistema; `chave.rs` protege a
+  identidade (DPAPI, Keychain ou arquivo 0600) e nunca apaga uma que não abriu. `SERVIDOR_PADRAO` (stream-net)
+  está vazio até existir um servidor público; a opção fica desligada.
+- Textos: nenhum texto de tela no código. Cada um é uma chave em `textos/chaves.rs` com uma linha em cada arquivo de
+  `idiomas/` (10 idiomas; um teste confere chaves e valores). Texto novo = chave nova nos dez.
+- Aparência: cores, letras, bordas e medidas vêm de `visual::atual()`; use as peças de `visual/componentes.rs`. O tema
+  é dado, nunca código: `stream-tema` lê as duas linguagens com limites de tamanho e listas fechadas de
+  propriedades e ações. Pausar, encerrar, sair, aceitar, recusar e remover são protegidos. O editor é desenhado com
+  o tema padrão. Saídas de emergência: `--tema-padrao` e Ctrl+Shift+T.
+- Sons de aviso (`sons.rs` + `stream-audio/src/avisos.rs`): tocam só localmente. Onde a captura do PC inteiro não
+  consegue deixar o Stream de fora (Linux, Windows antigo), ficam mudos durante essa captura.
+- Overlays (`overlays/`): viewports transparentes no Windows, macOS e X11; `wayland.rs` usa layer-shell numa
+  thread própria, desenhando na CPU. Sempre deixam o clique passar.
+- X11: a janela capturada pode sumir a qualquer momento. `x11.rs` tem o `Vigia` que percebe, e `app.rs` registra
+  um tratador para o winit não derrubar o app por erro de outra conexão X do processo.
 - `stream-decode` (mesmas regras de `unsafe` do `stream-encode`): decodificador H.264 da Microsoft (MFT
   síncrono) com DXVA num dispositivo D3D11 próprio; textura NV12 → cópia de leitura → RGBA na CPU
   (`nv12_para_rgba`, BT.709, em faixas de linhas, uma thread por núcleo até 8: 4K a 60 quadros/s). Começa em
@@ -71,6 +95,9 @@
   vídeo, canto inferior direito da área útil do monitor via `stream_capture::area_util_do_monitor`); arrasta com
   `StartDrag` e redimensiona com `BeginResize` nas alças. A janela normal é anotada a cada quadro para voltar igual
   (posição, tamanho, maximizada, tela cheia). A conexão, o decodificador e o som não são tocados.
+- Checar Windows e macOS num Linux: `cargo clippy --target ...` com um compilador C de mentira que cria objetos vazios
+  (`CC_<alvo>` e `AR_<alvo>`), porque o aws-lc compila C; serve só para checar, não para gerar o programa.
+- CI: ações fixadas por commit (o comentário diz a versão) e `cargo audit`. Para atualizar uma ação, troque o commit.
 - Exemplo `cargo run --example ponta_a_ponta`: captura → encoder → rede → decodificador, sem interface.
 - Prévia: nunca esperar a GPU no aviso de quadro (o Windows segura o dispositivo nesse aviso). A cópia é lida
   com `Map` sem espera, e a thread do quadro só usa `try_lock` no mutex da cópia; senão o encoder cai de
@@ -83,7 +110,7 @@
   `Emissor` manda a cada pessoa só os pacotes do codec dela. `Decodificador::enviar(codec, dados)` reabre ao
   trocar de codec. `GravadorMp4` só grava H.264.
 - Linux (fase 6, sem `unsafe`): GStreamer 0.25 em captura (`ximagesrc` + x11rb no X11; portal ScreenCast do
-  `ashpd` + `pipewiresrc` no Wayland, fonte única "Tela ou janela"), encoder (VA, NVENC, x264/openh264; HEVC e
+  `ashpd` + `pipewiresrc` no Wayland, fonte única "Escolher tela ou janela"), encoder (VA, NVENC, x264/openh264; HEVC e
   AV1 só na placa, x265/svtav1 só com `STREAM_TESTE_SOFTWARE`), decoder e som (`pulsesrc` no monitor da saída
   ou `pipewiresrc target-object` do nó do aplicativo, achado no `pw-dump`). Relógio: `CLOCK_MONOTONIC` em 100 ns.
   Caixa de som no Linux e no Mac: `stream-audio/src/caixa_cpal.rs` (cpal). Atenção: `try_pull_sample(None)`

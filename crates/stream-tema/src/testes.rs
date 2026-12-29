@@ -231,3 +231,16 @@ fn entradas_aleatorias_nunca_quebram() {
         assert_eq!(Botoes::ler(&botoes.escrever()), (botoes, vec![]));
     }
 }
+
+#[test]
+fn exemplos_do_leia_me_funcionam() {
+    let leia_me = include_str!("../../../README.md").replace("\r\n", "\n");
+    let bloco = |inicio: &str| {
+        let resto = leia_me.split_once(inicio).expect("bloco no README").1;
+        resto.split_once("```").expect("fim do bloco").0.to_string()
+    };
+    let (_, erros) = Folha::default().ler_por_cima(&bloco("```css\n"));
+    assert_eq!(erros, []);
+    let (_, erros) = Botoes::ler(&bloco("```text\n/* botões */"));
+    assert_eq!(erros, []);
+}
