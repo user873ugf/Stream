@@ -70,10 +70,13 @@ pub enum Aviso {
     Resolucao {
         linhas: Option<u16>,
     },
-    /// Resolução que esta pessoa está recebendo; `limitada` se não é a que ela pediu.
+    /// Resolução que esta pessoa está recebendo; `limitada` se não é a que ela pediu; `maximo` é
+    /// a de quem transmite.
     Versao {
         linhas: u16,
         limitada: bool,
+        #[serde(default)]
+        maximo: Option<u16>,
     },
     /// O que esta pessoa pode desenhar agora.
     Permissao {

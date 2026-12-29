@@ -647,12 +647,8 @@ impl Assistir {
             if c::item(ui, t(T::Automatica), self.resolucao.is_none()).clicked() {
                 nova = Some(None);
             }
-            for r in [
-                Resolucao::P1440,
-                Resolucao::P1080,
-                Resolucao::P720,
-                Resolucao::P480,
-            ] {
+            let maximo = estado.maximo.unwrap_or(Resolucao::P2160);
+            for r in Resolucao::TODAS.into_iter().rev().filter(|r| *r <= maximo) {
                 if c::item(ui, r.nome(), self.resolucao == Some(r)).clicked() {
                     nova = Some(Some(r));
                 }
@@ -694,6 +690,7 @@ impl Assistir {
             .minimo(vec2(48.0, 48.0))
             .mostrar(ui);
         egui::Popup::menu(&resposta)
+            .layout(egui::Layout::top_down(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(330.0);

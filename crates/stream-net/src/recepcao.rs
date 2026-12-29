@@ -84,6 +84,8 @@ pub struct EstadoRecepcao {
     /// Resolução que está vindo e se é menor que a pedida por falta de versão livre.
     pub resolucao: Option<Resolucao>,
     pub limitada: bool,
+    /// Maior resolução que quem transmite oferece.
+    pub maximo: Option<Resolucao>,
     /// O que esta pessoa pode desenhar agora.
     pub permissao: Permissao,
     /// Todos os que estão assistindo, e o número desta pessoa na lista.
@@ -109,6 +111,7 @@ struct Info {
     imagem: SituacaoDaImagem,
     resolucao: Option<Resolucao>,
     limitada: bool,
+    maximo: Option<Resolucao>,
     permissao: Permissao,
     pessoas: Vec<Participante>,
     voce: u64,
@@ -143,7 +146,12 @@ impl Info {
             Aviso::Entrou { nome } => self.acontecer(Acontecimento::Entrou(limpar_nome(&nome))),
             Aviso::Saiu { nome } => self.acontecer(Acontecimento::Saiu(limpar_nome(&nome))),
             Aviso::Pedido => self.acontecer(Acontecimento::Pedido(None)),
-            Aviso::Versao { linhas, limitada } => {
+            Aviso::Versao {
+                linhas,
+                limitada,
+                maximo,
+            } => {
+                self.maximo = maximo.and_then(Resolucao::de_linhas);
                 self.resolucao = Resolucao::de_linhas(linhas);
                 self.limitada = limitada;
             }
@@ -247,6 +255,7 @@ impl Recepcao {
                     .is_some_and(|t| t.elapsed() > avisos::SEM_SINAL),
             resolucao: info.resolucao,
             limitada: info.limitada,
+            maximo: info.maximo,
             permissao: info.permissao,
             pessoas: info.pessoas.clone(),
             voce: info.voce,

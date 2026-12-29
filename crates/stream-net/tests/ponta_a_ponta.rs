@@ -591,6 +591,11 @@ fn cada_um_escolhe_a_propria_resolucao() {
     assert!(esperar(Duration::from_secs(3), || {
         bia.estado().resolucao == Some(Resolucao::P720) && transmissao.versoes().len() == 1
     }));
+    // Os dois sabem o novo máximo, para só oferecer o que existe.
+    assert!(esperar(Duration::from_secs(3), || {
+        bia.estado().maximo == Some(Resolucao::P720)
+            && caio.estado().maximo == Some(Resolucao::P720)
+    }));
 }
 
 #[test]

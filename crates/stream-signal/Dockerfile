@@ -4,9 +4,11 @@
 FROM rust:1-slim AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p stream-signal
+RUN cargo build --release --locked -p stream-signal
 
 FROM debian:stable-slim
 COPY --from=build /src/target/release/stream-signal /usr/local/bin/stream-signal
+# Sem administrador dentro do contêiner.
+USER 10001:10001
 EXPOSE 47900
 CMD ["stream-signal", "--porta", "47900"]

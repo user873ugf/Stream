@@ -515,11 +515,13 @@ pub fn seletor(
         c.gamma_multiply(0.75),
     );
     let resposta = resposta.on_hover_cursor(egui::CursorIcon::PointingHand);
-    egui::Popup::menu(&resposta).show(|ui| {
-        ui.set_min_width(largura - 16.0);
-        ui.spacing_mut().item_spacing.y = 2.0;
-        conteudo(ui);
-    });
+    egui::Popup::menu(&resposta)
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .show(|ui| {
+            ui.set_min_width(largura - 16.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            conteudo(ui);
+        });
     resposta
 }
 

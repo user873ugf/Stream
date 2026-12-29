@@ -786,16 +786,22 @@ impl Anfitriao {
             let teto = s.pedida.unwrap_or(maximo).min(maximo);
             let (l, a) = resolucao.maior().unwrap_or(resolucao).min(teto).caixa();
             let desejada = u64::from(bitrate_para(l, a, fps)) * 13 / 10;
-            let mudou = {
+            let (mudou, novo_maximo) = {
                 let mut estado = travar(&s.estado);
                 estado.banda_desejada = desejada;
-                estado.versao.replace(entrega.versao) != Some(entrega.versao)
+                (
+                    estado.versao.replace(entrega.versao) != Some(entrega.versao),
+                    estado.maximo_avisado.replace(maximo) != Some(maximo),
+                )
             };
             if mudou {
                 self.interno.pedido_chave.store(true, Ordering::Relaxed);
+            }
+            if mudou || novo_maximo {
                 s.avisar(Aviso::Versao {
                     linhas: resolucao.linhas(),
                     limitada: entrega.limitada && s.pedida.is_some(),
+                    maximo: Some(maximo.linhas()),
                 });
             }
         }

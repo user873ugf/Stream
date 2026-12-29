@@ -649,6 +649,7 @@ impl Transmitir {
             .minimo(vec2(48.0, 48.0))
             .mostrar(ui);
         egui::Popup::menu(&resposta)
+            .layout(egui::Layout::top_down(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.set_width(340.0);

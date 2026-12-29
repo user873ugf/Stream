@@ -85,6 +85,8 @@ pub struct EstadoSessao {
     pub codecs: Vec<CodecDeVideo>,
     /// Versão que esta sessão deve enviar (em quem transmite, decidida pelo anfitrião).
     pub versao: Option<Versao>,
+    /// Máximo de quem transmite já contado a esta pessoa.
+    pub maximo_avisado: Option<stream_core::Resolucao>,
     /// Banda que valeria a pena ter, para a medição saber até onde procurar.
     pub banda_desejada: u64,
     /// Banda medida, em bits por segundo.

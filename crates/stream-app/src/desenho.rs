@@ -149,6 +149,7 @@ impl Prancheta {
             .circle_stroke(area.center(), 9.0, Stroke::new(1.0, atual().linha()));
         let resposta = resposta.on_hover_text(t(T::DesenhoCor));
         egui::Popup::menu(&resposta)
+            .layout(egui::Layout::top_down(egui::Align::Min))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 ui.horizontal(|ui| {
