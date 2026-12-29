@@ -182,7 +182,7 @@ impl Configuracoes {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(&mut filho, |ui| {
-                ui.set_max_width(620.0);
+                ui.set_max_width(ui.available_width().min(620.0));
                 ui.spacing_mut().item_spacing.y = 8.0;
                 let titulo = ABAS
                     .iter()
