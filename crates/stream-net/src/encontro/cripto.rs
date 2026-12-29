@@ -22,7 +22,7 @@ use crate::ErroRede;
 use crate::encontro::convite::resumo;
 
 /// Versão do envelope (primeiro byte).
-const VERSAO_ENVELOPE: u8 = 1;
+const VERSAO_ENVELOPE: u8 = 2;
 
 pub fn aleatorio<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
@@ -73,7 +73,7 @@ impl Identidade {
 
 fn texto_assinado(sala: &str, corpo: &[u8]) -> Vec<u8> {
     let mut texto = Vec::with_capacity(16 + sala.len() + corpo.len());
-    texto.extend_from_slice(b"stream-v1\0");
+    texto.extend_from_slice(b"stream-v2\0");
     texto.extend_from_slice(sala.as_bytes());
     texto.push(0);
     texto.extend_from_slice(corpo);
@@ -147,20 +147,20 @@ impl Efemera {
     pub fn chave_do_par(&self, outra: &[u8; 32], sala: &str) -> Result<ChaveDoPar, ErroRede> {
         let compartilhado = self.segredo.diffie_hellman(&PublicKey::from(*outra));
         if !compartilhado.was_contributory() {
-            return Err(ErroRede("chave efêmera inválida".into()));
+            return Err(ErroRede::interno("chave efêmera inválida"));
         }
         let (a, b) = if self.publica <= *outra {
             (self.publica, *outra)
         } else {
             (*outra, self.publica)
         };
-        let mut info = b"stream-par-v1".to_vec();
+        let mut info = b"stream-par-v2".to_vec();
         info.extend_from_slice(&a);
         info.extend_from_slice(&b);
         let mut chave = [0u8; 32];
         Hkdf::<Sha256>::new(Some(sala.as_bytes()), compartilhado.as_bytes())
             .expand(&info, &mut chave)
-            .map_err(|_| ErroRede("tamanho de chave inválido".into()))?;
+            .map_err(|_| ErroRede::interno("tamanho de chave inválido"))?;
         Ok(ChaveDoPar(chave))
     }
 }
@@ -183,7 +183,7 @@ impl ChaveDoPar {
     }
 
     pub fn decifrar(&self, base64: &str) -> Result<String, ErroRede> {
-        let erro = || ErroRede("a outra ponta mandou dados que não abrem".into());
+        let erro = || ErroRede::interno("a outra ponta mandou dados que não abrem");
         let dados = B64.decode(base64).map_err(|_| erro())?;
         if dados.len() < 24 + 16 {
             return Err(erro());

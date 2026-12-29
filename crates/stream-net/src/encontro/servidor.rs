@@ -11,23 +11,25 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 
 use super::{Abertura, PORTA_DO_SERVIDOR, nova_conexao};
-use crate::ErroRede;
+use crate::{Causa, ErroRede};
 
 /// Completa o endereço digitado: `host` → `ws://host:47900`, `host:porta` → `ws://host:porta`.
 pub fn normalizar(endereco: &str) -> Result<String, ErroRede> {
     let endereco = endereco.trim().trim_end_matches('/');
     if endereco.is_empty() {
-        return Err(ErroRede(
-            "escolha o endereço do servidor de encontro nas Configurações".into(),
+        return Err(ErroRede::nova(
+            Causa::SemEncontro,
+            "escolha o endereço do servidor de encontro nas Configurações",
         ));
     }
     if endereco.starts_with("ws://") || endereco.starts_with("wss://") {
         return Ok(endereco.to_string());
     }
     if endereco.contains("://") {
-        return Err(ErroRede(format!(
-            "o endereço do servidor começa com ws:// ou wss:// (não \"{endereco}\")"
-        )));
+        return Err(ErroRede::nova(
+            Causa::SemEncontro,
+            "o endereço do servidor começa com ws:// ou wss://",
+        ));
     }
     let tem_porta = endereco
         .rsplit_once(':')

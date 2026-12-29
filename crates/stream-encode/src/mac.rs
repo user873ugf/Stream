@@ -48,7 +48,9 @@ use objc2_video_toolbox::{
 };
 use stream_capture::{ConsumidorGpu, QuadroGpu};
 
-use crate::{CodecDeVideo, Config, Destino, Pacote, Painel, bitrate_para, tamanho_de_envio};
+use crate::{
+    CodecDeVideo, Config, Destino, Pacote, Painel, Versao, bitrate_para, tamanho_de_envio,
+};
 
 pub use crate::gravador_mp4::GravadorSistema;
 
@@ -166,7 +168,7 @@ pub fn codecs_suportados() -> Vec<CodecDeVideo> {
 
 /// O que o bloco de saída de cada quadro precisa.
 struct Saida {
-    codec: CodecDeVideo,
+    versao: Versao,
     destino: Mutex<Destino>,
     painel: Painel,
     na_fila: AtomicU32,
@@ -179,6 +181,9 @@ struct Motor {
     /// Tamanho da imagem da captura para a qual a sessão foi aberta.
     origem: (u32, u32),
     duracao: CMTime,
+    /// Taxa ideal para o tamanho e taxa em uso.
+    ideal: u32,
+    bitrate: u32,
 }
 
 // SAFETY: as sessões do VideoToolbox e o pool do CoreVideo podem ser usados de qualquer thread
@@ -189,7 +194,8 @@ impl Motor {
     fn abrir(config: Config, origem: (u32, u32), saida: &Saida) -> Resultado<Self> {
         let (largura, altura) = tamanho_de_envio(origem.0, origem.1, config.resolucao.caixa());
         let fps = config.quadros_por_segundo.max(1);
-        let bitrate = bitrate_para(largura, altura, fps);
+        let ideal = bitrate_para(largura, altura, fps);
+        let bitrate = saida.painel.bitrate(ideal);
         let sessao = match criar_sessao(config.codec, largura, altura, true) {
             Ok(s) => s,
             Err(_) if config.codec == CodecDeVideo::H264 => {
@@ -332,10 +338,20 @@ impl Motor {
             origem,
             // SAFETY: construtor simples de CMTime.
             duracao: unsafe { CMTime::new(1, fps as i32) },
+            ideal,
+            bitrate,
         })
     }
 
-    fn enviar(&self, quadro: &QuadroGpu<'_>, saida: &Arc<Saida>) -> Resultado<()> {
+    fn enviar(&mut self, quadro: &QuadroGpu<'_>, saida: &Arc<Saida>) -> Resultado<()> {
+        if let Some(nova) = saida.painel.bitrate_novo(self.bitrate, self.ideal) {
+            self.bitrate = nova;
+            // SAFETY: constante do VideoToolbox.
+            let chave = unsafe { kVTCompressionPropertyKey_AverageBitRate };
+            if propriedade(&self.sessao, chave, &numero(nova as i32)) == 0 {
+                saida.painel.alterar(|e| e.bitrate_alvo = nova);
+            }
+        }
         if saida.na_fila.load(Ordering::Relaxed) >= MAXIMO_NA_FILA {
             saida.painel.alterar(|e| e.descartados += 1);
             return Ok(());
@@ -378,14 +394,14 @@ impl Motor {
                     s.painel.alterar(|e| e.descartados += 1);
                     return;
                 };
-                if let Some((dados, chave)) = annex_b(s.codec, amostra) {
+                if let Some((dados, chave)) = annex_b(s.versao.codec, amostra) {
                     s.painel.alterar(|e| {
                         e.quadros += 1;
                         e.quadros_chave += u64::from(chave);
                         e.bytes += dados.len() as u64;
                     });
                     let pacote = Pacote {
-                        codec: s.codec,
+                        versao: s.versao,
                         dados,
                         tempo_100ns: tempo,
                         chave,
@@ -532,7 +548,7 @@ impl Codificador {
         Self {
             config,
             saida: Arc::new(Saida {
-                codec: config.codec,
+                versao: config.versao(),
                 destino: Mutex::new(destino),
                 painel,
                 na_fila: AtomicU32::new(0),
@@ -569,7 +585,7 @@ impl ConsumidorGpu for Codificador {
                 Err(e) => return self.falhar(e),
             }
         }
-        if let Some(motor) = &self.motor
+        if let Some(motor) = &mut self.motor
             && let Err(e) = motor.enviar(quadro, &self.saida)
         {
             self.saida.painel.alterar(|est| est.erro = Some(e));

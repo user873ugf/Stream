@@ -9,20 +9,22 @@
 //! Por sistema: Media Foundation no Windows; GStreamer no Linux (VA-API, NVENC, e x264 como
 //! reserva para o H.264); VideoToolbox no macOS (H.264 e HEVC; a Apple não codifica AV1).
 //!
-//! Cada pessoa assistindo pode precisar de um codec diferente (o melhor que o PC dela
-//! decodifica). [`codificadores`] liga vários encoders na mesma captura, um por codec pedido em
-//! [`Grupo::definir_codecs`]. [`codecs_suportados`] diz quais codecs este PC codifica.
+//! Cada pessoa assistindo pode precisar de uma [`Versao`] diferente (o melhor codec que o PC
+//! dela decodifica, na resolução que ela escolheu). [`codificadores`] liga vários encoders na
+//! mesma captura, um por versão pedida em [`Grupo::definir_versoes`]. A taxa de bits muda com o
+//! encoder aberto ([`Painel::definir_bitrate`]). [`codecs_suportados`] diz quais codecs este PC
+//! codifica.
 
 // `unsafe` só é liberado dentro do módulo do sistema (ver Cargo.toml).
 #![deny(unsafe_code)]
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use stream_capture::ConsumidorGpu;
 use stream_capture::QuadroGpu;
-pub use stream_core::CodecDeVideo;
+pub use stream_core::{CodecDeVideo, Resolucao, Versao, VersaoEmUso, bitrate_para};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -49,55 +51,21 @@ mod outros;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
-/// Resolução máxima do vídeo enviado. A imagem é reduzida para caber, mantendo a proporção.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Resolucao {
-    P720,
-    P1080,
-    P1440,
-    /// 4K: 3840 × 2160.
-    P2160,
-    /// Do tamanho da fonte (até 4K).
-    Original,
-}
-
-impl Resolucao {
-    pub const TODAS: [Resolucao; 5] = [
-        Resolucao::P720,
-        Resolucao::P1080,
-        Resolucao::P1440,
-        Resolucao::P2160,
-        Resolucao::Original,
-    ];
-
-    pub fn nome(self) -> &'static str {
-        match self {
-            Resolucao::P720 => "720p",
-            Resolucao::P1080 => "1080p",
-            Resolucao::P1440 => "1440p",
-            Resolucao::P2160 => "4K (2160p)",
-            Resolucao::Original => "Original",
-        }
-    }
-
-    /// Caixa (largura, altura) em que o vídeo tem que caber.
-    pub fn caixa(self) -> (u32, u32) {
-        match self {
-            Resolucao::P720 => (1280, 720),
-            Resolucao::P1080 => (1920, 1080),
-            Resolucao::P1440 => (2560, 1440),
-            Resolucao::P2160 => (3840, 2160),
-            Resolucao::Original => (3840, 2160),
-        }
-    }
-}
-
 /// Configuração do encoder.
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub codec: CodecDeVideo,
     pub resolucao: Resolucao,
     pub quadros_por_segundo: u32,
+}
+
+impl Config {
+    pub fn versao(&self) -> Versao {
+        Versao {
+            codec: self.codec,
+            resolucao: self.resolucao,
+        }
+    }
 }
 
 impl Default for Config {
@@ -114,7 +82,7 @@ impl Default for Config {
 /// início); AV1 em OBUs com tamanho ("low overhead bitstream format").
 #[derive(Clone)]
 pub struct Pacote {
-    pub codec: CodecDeVideo,
+    pub versao: Versao,
     pub dados: Vec<u8>,
     /// Momento do quadro, em unidades de 100 ns.
     pub tempo_100ns: i64,
@@ -125,7 +93,7 @@ pub struct Pacote {
 impl fmt::Debug for Pacote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pacote")
-            .field("codec", &self.codec)
+            .field("versao", &self.versao)
             .field("bytes", &self.dados.len())
             .field("tempo_100ns", &self.tempo_100ns)
             .field("chave", &self.chave)
@@ -166,6 +134,8 @@ pub struct Painel(Arc<PainelInterno>);
 struct PainelInterno {
     estado: Mutex<Estado>,
     pedido_chave: AtomicBool,
+    /// Taxa de bits máxima pedida (0 = a ideal para o tamanho).
+    bitrate: AtomicU32,
 }
 
 impl Painel {
@@ -187,6 +157,28 @@ impl Painel {
     #[allow(dead_code)]
     fn quadro_chave_pedido(&self) -> bool {
         self.0.pedido_chave.swap(false, Ordering::Relaxed)
+    }
+
+    /// Limita a taxa de bits, também com o encoder já aberto. O encoder nunca passa da taxa
+    /// ideal para o tamanho da imagem.
+    pub fn definir_bitrate(&self, bitrate: u32) {
+        self.0.bitrate.store(bitrate, Ordering::Relaxed);
+    }
+
+    /// A taxa que o encoder deve usar, dada a ideal para o tamanho.
+    fn bitrate(&self, ideal: u32) -> u32 {
+        match self.0.bitrate.load(Ordering::Relaxed) {
+            0 => ideal,
+            pedida => pedida.min(ideal),
+        }
+    }
+
+    /// A taxa nova, se mudou o bastante para valer a pena mexer no encoder.
+    #[allow(dead_code)]
+    fn bitrate_novo(&self, atual: u32, ideal: u32) -> Option<u32> {
+        let nova = self.bitrate(ideal);
+        let mudou = nova.abs_diff(atual) > atual / 20 || (nova == ideal && atual != ideal);
+        mudou.then_some(nova)
     }
 
     fn alterar(&self, f: impl FnOnce(&mut Estado)) {
@@ -215,58 +207,60 @@ pub fn codecs_suportados() -> Vec<CodecDeVideo> {
 /// Recebe os pacotes de todos os encoders de um [`Grupo`] (em threads de encoder diferentes).
 pub type DestinoCompartilhado = Arc<dyn Fn(&Pacote) + Send + Sync>;
 
-/// Vários encoders ligados na mesma captura, um por codec. Feito para quem transmite para
-/// várias pessoas: quem tem um PC que só decodifica H.264 recebe H.264, quem decodifica HEVC
-/// recebe HEVC, cada um do seu encoder. Clonável; a captura fica com o outro lado.
+/// Vários encoders ligados na mesma captura, um por versão (codec e resolução). Feito para quem
+/// transmite para várias pessoas: quem tem um PC que só decodifica H.264 recebe H.264, quem
+/// decodifica HEVC recebe HEVC, quem escolheu 720p recebe 720p, cada um do seu encoder.
+/// Clonável; a captura fica com o outro lado.
 #[derive(Clone, Default)]
-pub struct Grupo(Arc<Mutex<Pedidos>>);
+pub struct Grupo(Arc<Mutex<Vec<Pedido>>>);
 
-#[derive(Default)]
-struct Pedidos {
-    /// Codecs que devem ter encoder.
-    codecs: Vec<CodecDeVideo>,
-    /// Painel de cada encoder aberto (ou prestes a abrir).
-    paineis: Vec<(CodecDeVideo, Painel)>,
+/// Uma versão que deve ter encoder.
+#[derive(Clone)]
+struct Pedido {
+    versao: Versao,
+    quadros_por_segundo: u32,
+    painel: Painel,
 }
 
 impl Grupo {
-    /// Quais codecs devem ter encoder. Os novos abrem no próximo quadro (começando num
-    /// quadro-chave); os que saíram da lista fecham.
-    pub fn definir_codecs(&self, codecs: &[CodecDeVideo]) {
-        let codecs = CodecDeVideo::ordenar(codecs);
+    /// Quais versões devem ter encoder. As novas abrem no próximo quadro (começando num
+    /// quadro-chave); as que saíram da lista fecham; nas que ficam, a taxa de bits e os quadros
+    /// por segundo mudam sem reabrir.
+    pub fn definir_versoes(&self, versoes: &[VersaoEmUso]) {
         let mut pedidos = travar(&self.0);
-        if pedidos.codecs != codecs {
-            pedidos.paineis.retain(|(c, _)| codecs.contains(c));
-            for &codec in &codecs {
-                if !pedidos.paineis.iter().any(|(c, _)| *c == codec) {
+        pedidos.retain(|p| versoes.iter().any(|v| v.versao == p.versao));
+        for v in versoes {
+            let i = match pedidos.iter().position(|p| p.versao == v.versao) {
+                Some(i) => i,
+                None => {
                     let painel = Painel::default();
-                    painel.alterar(|e| e.codec = Some(codec));
-                    pedidos.paineis.push((codec, painel));
+                    painel.alterar(|e| e.codec = Some(v.versao.codec));
+                    pedidos.push(Pedido {
+                        versao: v.versao,
+                        quadros_por_segundo: v.quadros_por_segundo,
+                        painel,
+                    });
+                    pedidos.len() - 1
                 }
-            }
-            pedidos.codecs = codecs;
+            };
+            pedidos[i].quadros_por_segundo = v.quadros_por_segundo;
+            pedidos[i].painel.definir_bitrate(v.bitrate);
         }
-    }
-
-    /// Os codecs pedidos agora, do melhor para o pior.
-    pub fn codecs(&self) -> Vec<CodecDeVideo> {
-        travar(&self.0).codecs.clone()
+        pedidos.sort_by_key(|p| p.versao);
     }
 
     /// Painel de cada encoder, do melhor codec para o pior.
-    pub fn paineis(&self) -> Vec<(CodecDeVideo, Painel)> {
-        let pedidos = travar(&self.0);
-        pedidos
-            .codecs
+    pub fn paineis(&self) -> Vec<(Versao, Painel)> {
+        travar(&self.0)
             .iter()
-            .filter_map(|c| pedidos.paineis.iter().find(|(p, _)| p == c).cloned())
+            .map(|p| (p.versao, p.painel.clone()))
             .collect()
     }
 
     /// Pede um quadro-chave a todos os encoders.
     pub fn pedir_quadro_chave(&self) {
-        for (_, painel) in &travar(&self.0).paineis {
-            painel.pedir_quadro_chave();
+        for p in travar(&self.0).iter() {
+            p.painel.pedir_quadro_chave();
         }
     }
 }
@@ -275,26 +269,48 @@ fn travar<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Cria o lado da captura de um [`Grupo`]. `config.codec` é ignorado: cada encoder usa o codec
-/// pedido. Começa com os codecs que já estiverem no grupo.
-pub fn codificadores(
-    config: Config,
-    grupo: Grupo,
-    destino: DestinoCompartilhado,
-) -> Box<dyn ConsumidorGpu> {
+/// Cria o lado da captura de um [`Grupo`]. Começa com as versões que já estiverem no grupo.
+pub fn codificadores(grupo: Grupo, destino: DestinoCompartilhado) -> Box<dyn ConsumidorGpu> {
     Box::new(Multiplos {
-        config,
         grupo,
         destino,
         abertos: Vec::new(),
     })
 }
 
+/// Um encoder aberto do grupo.
+struct Aberto {
+    versao: Versao,
+    painel: Painel,
+    ritmo: Ritmo,
+    encoder: Box<dyn ConsumidorGpu>,
+}
+
+/// Deixa passar no máximo tantos quadros por segundo, sem reabrir o encoder.
+#[derive(Default)]
+struct Ritmo {
+    quadros_por_segundo: u32,
+    /// Quando o próximo quadro pode passar.
+    proximo: i64,
+}
+
+impl Ritmo {
+    fn passa(&mut self, tempo_100ns: i64) -> bool {
+        let intervalo = 10_000_000 / i64::from(self.quadros_por_segundo.max(1));
+        // Um quarto de folga: a captura não entrega os quadros exatamente no horário.
+        if tempo_100ns < self.proximo - intervalo / 4 {
+            return false;
+        }
+        // Segue a grade para não perder ritmo; depois de uma parada, recomeça daqui.
+        self.proximo = (self.proximo + intervalo).max(tempo_100ns + intervalo / 2);
+        true
+    }
+}
+
 struct Multiplos {
-    config: Config,
     grupo: Grupo,
     destino: DestinoCompartilhado,
-    abertos: Vec<(CodecDeVideo, Painel, Box<dyn ConsumidorGpu>)>,
+    abertos: Vec<Aberto>,
 }
 
 impl Multiplos {
@@ -308,30 +324,39 @@ impl Multiplos {
         let mut fechar = Vec::new();
         let mut i = 0;
         while i < self.abertos.len() {
-            let (codec, painel, _) = &self.abertos[i];
-            if pedidos
-                .paineis
+            let aberto = &mut self.abertos[i];
+            match pedidos
                 .iter()
-                .any(|(c, p)| c == codec && Arc::ptr_eq(&p.0, &painel.0))
+                .find(|p| Arc::ptr_eq(&p.painel.0, &aberto.painel.0))
             {
-                i += 1;
-            } else {
-                fechar.push(self.abertos.remove(i));
+                Some(p) => {
+                    aberto.ritmo.quadros_por_segundo = p.quadros_por_segundo;
+                    i += 1;
+                }
+                None => fechar.push(self.abertos.remove(i)),
             }
         }
-        for (codec, painel) in &pedidos.paineis {
-            if self.abertos.iter().any(|(c, _, _)| c == codec) {
+        for p in pedidos.iter() {
+            if self.abertos.iter().any(|a| a.versao == p.versao) {
                 continue;
             }
             let config = Config {
-                codec: *codec,
-                ..self.config
+                codec: p.versao.codec,
+                resolucao: p.versao.resolucao,
+                quadros_por_segundo: p.quadros_por_segundo,
             };
             let destino = Arc::clone(&self.destino);
-            let consumidor =
-                sistema::Codificador::novo(config, Box::new(move |p| destino(p)), painel.clone());
-            self.abertos
-                .push((*codec, painel.clone(), Box::new(consumidor)));
+            let encoder =
+                sistema::Codificador::novo(config, Box::new(move |q| destino(q)), p.painel.clone());
+            self.abertos.push(Aberto {
+                versao: p.versao,
+                painel: p.painel.clone(),
+                ritmo: Ritmo {
+                    quadros_por_segundo: p.quadros_por_segundo,
+                    proximo: 0,
+                },
+                encoder: Box::new(encoder),
+            });
         }
         drop(pedidos);
         if !fechar.is_empty() {
@@ -349,8 +374,10 @@ impl Multiplos {
 impl ConsumidorGpu for Multiplos {
     fn quadro(&mut self, quadro: &QuadroGpu<'_>) {
         self.sincronizar();
-        for (_, _, encoder) in &mut self.abertos {
-            encoder.quadro(quadro);
+        for aberto in &mut self.abertos {
+            if aberto.ritmo.passa(quadro.tempo_100ns) {
+                aberto.encoder.quadro(quadro);
+            }
         }
     }
 }
@@ -387,7 +414,7 @@ impl GravadorMp4 {
 
     /// Grava um pacote. Pacotes que não são H.264 são ignorados.
     pub fn escrever(&mut self, pacote: &Pacote) -> Result<(), ErroGravacao> {
-        if pacote.codec != CodecDeVideo::H264 {
+        if pacote.versao.codec != CodecDeVideo::H264 {
             return Ok(());
         }
         self.interno.escrever(pacote)
@@ -402,13 +429,6 @@ impl GravadorMp4 {
     pub fn finalizar(self) -> Result<(), ErroGravacao> {
         self.interno.finalizar()
     }
-}
-
-/// Taxa de bits pedida ao encoder: cerca de 0,07 bit por pixel por quadro (boa para tela,
-/// com texto nítido), entre 2 e 40 Mb/s.
-pub fn bitrate_para(largura: u32, altura: u32, quadros_por_segundo: u32) -> u32 {
-    let bits = u64::from(largura) * u64::from(altura) * u64::from(quadros_por_segundo) * 7 / 100;
-    bits.clamp(2_000_000, 40_000_000) as u32
 }
 
 /// Tamanho do vídeo codificado: a fonte reduzida para caber na caixa, mantendo a proporção,
@@ -489,10 +509,64 @@ mod testes {
     }
 
     #[test]
-    fn bitrate_tem_limites() {
-        assert_eq!(bitrate_para(1920, 1080, 60), 8_709_120);
-        assert_eq!(bitrate_para(320, 240, 30), 2_000_000);
-        assert_eq!(bitrate_para(7680, 4320, 60), 40_000_000);
+    fn ritmo_corta_60_para_30_e_deixa_passar_o_que_ja_e_lento() {
+        let contar = |fps, intervalo: i64, quadros: i64| {
+            let mut ritmo = Ritmo {
+                quadros_por_segundo: fps,
+                proximo: 0,
+            };
+            (0..quadros)
+                .filter(|i| ritmo.passa(1_000_000_000 + i * intervalo))
+                .count()
+        };
+        assert_eq!(contar(60, 166_667, 600), 600);
+        let metade = contar(30, 166_667, 600);
+        assert!((295..=305).contains(&metade), "{metade}");
+        // Uma tela a 144 Hz cortada para 60.
+        let de_144 = contar(60, 69_444, 1440);
+        assert!((570..=610).contains(&de_144), "{de_144}");
+        assert_eq!(contar(60, 5_000_000, 20), 20);
+    }
+
+    #[test]
+    fn taxa_so_muda_quando_vale_a_pena() {
+        let painel = Painel::default();
+        assert_eq!(painel.bitrate(8_000_000), 8_000_000);
+        painel.definir_bitrate(20_000_000);
+        assert_eq!(painel.bitrate(8_000_000), 8_000_000, "nunca acima da ideal");
+        painel.definir_bitrate(7_900_000);
+        assert_eq!(painel.bitrate_novo(8_000_000, 8_000_000), None);
+        painel.definir_bitrate(4_000_000);
+        assert_eq!(painel.bitrate_novo(8_000_000, 8_000_000), Some(4_000_000));
+        painel.definir_bitrate(0);
+        assert_eq!(painel.bitrate_novo(7_900_000, 8_000_000), Some(8_000_000));
+    }
+
+    #[test]
+    fn grupo_mantem_o_encoder_que_continua() {
+        let v = |resolucao, bitrate| VersaoEmUso {
+            versao: Versao {
+                codec: CodecDeVideo::H264,
+                resolucao,
+            },
+            bitrate,
+            quadros_por_segundo: 60,
+        };
+        let grupo = Grupo::default();
+        grupo.definir_versoes(&[v(Resolucao::P1080, 8_000_000)]);
+        let antes = grupo.paineis()[0].1.clone();
+        grupo.definir_versoes(&[
+            v(Resolucao::P720, 3_000_000),
+            v(Resolucao::P1080, 5_000_000),
+        ]);
+        let paineis = grupo.paineis();
+        assert_eq!(paineis.len(), 2);
+        let (_, depois) = paineis
+            .iter()
+            .find(|(v, _)| v.resolucao == Resolucao::P1080)
+            .unwrap();
+        assert!(Arc::ptr_eq(&antes.0, &depois.0));
+        assert_eq!(depois.bitrate(8_000_000), 5_000_000);
     }
 
     #[test]

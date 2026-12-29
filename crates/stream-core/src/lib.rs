@@ -91,9 +91,120 @@ impl CodecDeVideo {
     }
 }
 
+/// Resolução máxima do vídeo enviado. A imagem é reduzida para caber, mantendo a proporção.
+///
+/// A ordem das variantes é do menor para o maior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Resolucao {
+    /// Só para quem assiste com internet fraca; quem transmite não escolhe esta.
+    P480,
+    P720,
+    P1080,
+    P1440,
+    /// 4K: 3840 × 2160.
+    P2160,
+}
+
+impl Resolucao {
+    /// Todas, da menor para a maior.
+    pub const TODAS: [Resolucao; 5] = [
+        Resolucao::P480,
+        Resolucao::P720,
+        Resolucao::P1080,
+        Resolucao::P1440,
+        Resolucao::P2160,
+    ];
+
+    /// As que quem transmite pode escolher como máximo.
+    pub const PARA_TRANSMITIR: [Resolucao; 4] = [
+        Resolucao::P720,
+        Resolucao::P1080,
+        Resolucao::P1440,
+        Resolucao::P2160,
+    ];
+
+    pub const fn nome(self) -> &'static str {
+        match self {
+            Resolucao::P480 => "480p",
+            Resolucao::P720 => "720p",
+            Resolucao::P1080 => "1080p",
+            Resolucao::P1440 => "1440p",
+            Resolucao::P2160 => "4K",
+        }
+    }
+
+    /// Caixa (largura, altura) em que o vídeo tem que caber.
+    pub const fn caixa(self) -> (u32, u32) {
+        match self {
+            Resolucao::P480 => (854, 480),
+            Resolucao::P720 => (1280, 720),
+            Resolucao::P1080 => (1920, 1080),
+            Resolucao::P1440 => (2560, 1440),
+            Resolucao::P2160 => (3840, 2160),
+        }
+    }
+
+    /// Número de linhas: é ele que vai nas mensagens e nas configurações (720, 1080...).
+    pub const fn linhas(self) -> u16 {
+        self.caixa().1 as u16
+    }
+
+    pub fn de_linhas(linhas: u16) -> Option<Self> {
+        Self::TODAS.into_iter().find(|r| r.linhas() == linhas)
+    }
+
+    /// O degrau logo abaixo.
+    pub fn menor(self) -> Option<Self> {
+        Self::TODAS.into_iter().rev().find(|r| *r < self)
+    }
+
+    /// O degrau logo acima.
+    pub fn maior(self) -> Option<Self> {
+        Self::TODAS.into_iter().find(|r| *r > self)
+    }
+}
+
+/// Taxa de bits pedida ao encoder com a rede boa: cerca de 0,07 bit por pixel por quadro (boa
+/// para tela, com texto nítido), entre 1 e 40 Mb/s.
+pub fn bitrate_para(largura: u32, altura: u32, quadros_por_segundo: u32) -> u32 {
+    let bits = u64::from(largura) * u64::from(altura) * u64::from(quadros_por_segundo) * 7 / 100;
+    bits.clamp(1_000_000, 40_000_000) as u32
+}
+
+/// Uma versão do vídeo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Versao {
+    pub codec: CodecDeVideo,
+    pub resolucao: Resolucao,
+}
+
+/// Uma versão e como codificá-la agora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersaoEmUso {
+    pub versao: Versao,
+    pub bitrate: u32,
+    pub quadros_por_segundo: u32,
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn degraus_de_resolucao() {
+        assert_eq!(Resolucao::P1080.menor(), Some(Resolucao::P720));
+        assert_eq!(Resolucao::P480.menor(), None);
+        assert_eq!(Resolucao::P2160.maior(), None);
+        assert_eq!(Resolucao::de_linhas(1440), Some(Resolucao::P1440));
+        assert_eq!(Resolucao::de_linhas(1), None);
+    }
+
+    #[test]
+    fn bitrate_tem_limites() {
+        assert_eq!(bitrate_para(1920, 1080, 60), 8_709_120);
+        assert_eq!(bitrate_para(320, 240, 30), 1_000_000);
+        assert_eq!(bitrate_para(7680, 4320, 60), 40_000_000);
+    }
 
     #[test]
     fn escolhe_o_melhor_codec_em_comum() {

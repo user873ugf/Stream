@@ -5,11 +5,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use stream_net::desenho::{Comando, Forma};
 use stream_net::{
-    CodecDeVideo, ConfigConexao, Encontro, FaseRecepcao, Identidade, Quadro, Recepcao, Som,
-    Transmissao,
+    Acontecimento, Causa, CodecDeVideo, ConfigConexao, Encontro, FaseRecepcao, Identidade,
+    Permissao, Quadro, Recepcao, Resolucao, SituacaoDaImagem, Som, Transmissao, Versao,
 };
 use stream_signal::Servidor;
+
+fn versao(codec: CodecDeVideo) -> Versao {
+    Versao {
+        codec,
+        resolucao: Resolucao::P1080,
+    }
+}
 
 /// Um "quadro" com a cara de H.264: código de início + cabeçalho NAL + bytes.
 fn quadro_falso(n: u32, chave: bool, tamanho: usize) -> Quadro {
@@ -24,7 +32,7 @@ fn quadro_falso(n: u32, chave: bool, tamanho: usize) -> Quadro {
     // Bytes que nunca formam um código de início (00 00 01).
     dados.extend((0..tamanho).map(|i| ((i as u32 + n) % 250 + 1) as u8));
     Quadro {
-        codec: CodecDeVideo::H264,
+        versao: versao(CodecDeVideo::H264),
         dados: dados.into(),
         tempo_100ns: i64::from(n) * 166_667,
         chave,
@@ -42,6 +50,62 @@ fn esperar(prazo: Duration, mut condicao: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// Espera o anfitrião decidir que versão cada pessoa recebe.
+fn esperar_versao(transmissao: &Transmissao) {
+    assert!(esperar(Duration::from_secs(5), || {
+        let gente = transmissao.espectadores();
+        !gente.is_empty() && gente.iter().all(|e| e.versao.is_some())
+    }));
+}
+
+/// Abre uma transmissão e deixa uma pessoa entrar.
+fn dupla(servidor: &Servidor) -> (Transmissao, Recepcao, Arc<Mutex<Vec<QuadroVisto>>>) {
+    let transmissao = Transmissao::iniciar(config(servidor, "Ana")).unwrap();
+    let (recepcao, vistos) = entrar(servidor, &transmissao, "Bia");
+    (transmissao, recepcao, vistos)
+}
+
+/// Bytes de cada quadro que chegou.
+type QuadroVisto = usize;
+
+fn entrar(
+    servidor: &Servidor,
+    transmissao: &Transmissao,
+    nome: &str,
+) -> (Recepcao, Arc<Mutex<Vec<QuadroVisto>>>) {
+    let vistos: Arc<Mutex<Vec<QuadroVisto>>> = Arc::default();
+    let v = Arc::clone(&vistos);
+    let recepcao = Recepcao::conectar(
+        &transmissao.convite(),
+        config(servidor, nome),
+        Box::new(move |q| v.lock().unwrap().push(q.dados.len())),
+    )
+    .unwrap();
+    assert!(esperar(Duration::from_secs(10), || transmissao
+        .pedidos()
+        .iter()
+        .any(|p| p.pessoa.nome == nome)));
+    let pedidos = transmissao.pedidos();
+    let pedido = pedidos.iter().find(|p| p.pessoa.nome == nome).unwrap();
+    transmissao.aceitar(pedido.id);
+    assert!(
+        esperar(Duration::from_secs(15), || recepcao.estado().fase
+            == FaseRecepcao::Conectada
+            && !recepcao.estado().pessoas.is_empty()),
+        "{nome} não entrou: {:?}",
+        recepcao.estado().fase
+    );
+    esperar_versao(transmissao);
+    (recepcao, vistos)
+}
+
+fn fim(recepcao: &Recepcao) -> Option<Causa> {
+    match recepcao.estado().fase {
+        FaseRecepcao::Encerrada(e) => Some(e.causa),
+        _ => None,
+    }
+}
+
 fn config(servidor: &Servidor, nome: &str) -> ConfigConexao {
     ConfigConexao {
         encontro: Encontro::Servidor {
@@ -50,6 +114,7 @@ fn config(servidor: &Servidor, nome: &str) -> ConfigConexao {
         identidade: Identidade::nova(),
         nome: nome.into(),
         usar_stun: false,
+        abrir_porta: false,
         codecs: Vec::new(),
     }
 }
@@ -64,7 +129,7 @@ fn convite_sala_de_espera_e_video() {
 
     let transmissao = Transmissao::iniciar(config_ana).expect("abrir a transmissão");
     let convite = transmissao.convite();
-    assert_eq!(convite.len(), 19, "convite curto, sem IP: {convite}");
+    assert_eq!(convite.len(), 39, "32 letras, sem IP: {convite}");
     assert!(esperar(Duration::from_secs(5), || {
         transmissao.situacao_do_encontro().conectados == 1
     }));
@@ -121,6 +186,8 @@ fn convite_sala_de_espera_e_video() {
     // Quem acabou de entrar pede um quadro-chave.
     assert!(transmissao.quadro_chave_pedido());
 
+    esperar_versao(&transmissao);
+
     let emissor = transmissao.emissor();
     // Antes do primeiro quadro-chave nada é enviado.
     emissor.enviar(&quadro_falso(0, false, 1000));
@@ -174,6 +241,8 @@ fn som_chega_no_mesmo_relogio_do_video() {
         .first()
         .is_some_and(|e| e.conectado)));
 
+    esperar_versao(&transmissao);
+
     // Relógio de quem transmite bem longe do zero, como o contador do Windows depois de dias
     // ligado: quem assiste recebe os tempos a partir de uma origem comum.
     let base: i64 = 3_600 * 24 * 10_000_000;
@@ -225,7 +294,7 @@ fn recusado_fica_sabendo() {
     transmissao.recusar(transmissao.pedidos()[0].id);
     assert!(esperar(Duration::from_secs(10), || matches!(
         recepcao.estado().fase,
-        FaseRecepcao::Encerrada(ref m) if m.contains("recusou")
+        FaseRecepcao::Encerrada(ref e) if e.codigo() == "ENTRADA-1"
     )));
     assert!(transmissao.espectadores().is_empty());
 }
@@ -254,7 +323,7 @@ fn outro_convite_nao_acha_a_transmissao() {
     let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
     let transmissao = Transmissao::iniciar(config(&servidor, "Ana")).unwrap();
     let recepcao = Recepcao::conectar(
-        "k7m2-q9xa-4rtz-p8wd",
+        "k7m2-q9xa-4rtz-p8wd-0000-1111-2222-3333",
         config(&servidor, "Intrusa"),
         Box::new(|_| {}),
     )
@@ -281,6 +350,7 @@ fn servidor_fora_do_ar_aparece_na_situacao() {
         identidade: Identidade::nova(),
         nome: "Ana".into(),
         usar_stun: false,
+        abrir_porta: false,
         codecs: Vec::new(),
     };
     let transmissao = Transmissao::iniciar(config.clone()).unwrap();
@@ -302,7 +372,7 @@ fn quadro_hevc(tamanho: usize) -> Quadro {
     }
     dados.extend((0..tamanho).map(|i| (i % 250 + 1) as u8));
     Quadro {
-        codec: CodecDeVideo::H265,
+        versao: versao(CodecDeVideo::H265),
         dados: dados.into(),
         tempo_100ns: 0,
         chave: true,
@@ -326,7 +396,7 @@ fn quadro_av1(tamanho: usize) -> Quadro {
     }
     dados.extend((0..tamanho).map(|i| (i % 250 + 1) as u8));
     Quadro {
-        codec: CodecDeVideo::Av1,
+        versao: versao(CodecDeVideo::Av1),
         dados: dados.into(),
         tempo_100ns: 0,
         chave: true,
@@ -385,30 +455,31 @@ fn cada_pessoa_recebe_o_melhor_codec_que_os_dois_tem() {
         .filter(|e| e.conectado)
         .count()
         == 3));
-    assert_eq!(transmissao.codecs_em_uso(), vec![Av1, H265, H264]);
-    for espectador in transmissao.espectadores() {
-        let esperado = match espectador.pessoa.nome.as_str() {
-            "Bia" => H265,
-            "Caio" => H264,
-            _ => Av1,
-        };
-        assert_eq!(
-            espectador.codec,
-            Some(esperado),
-            "{}",
-            espectador.pessoa.nome
-        );
-    }
+    // No máximo duas versões ao mesmo tempo: alguém cai no H.264, que todos têm.
+    assert!(esperar(Duration::from_secs(5), || transmissao
+        .espectadores()
+        .iter()
+        .all(|e| e.versao.is_some())
+        && transmissao.versoes().len() == 2));
+    // Espera o plano com os três.
+    std::thread::sleep(Duration::from_millis(700));
+    let esperados: Vec<CodecDeVideo> = ["Bia", "Caio", "Dani"]
+        .iter()
+        .map(|nome| {
+            let gente = transmissao.espectadores();
+            let e = gente.iter().find(|e| e.pessoa.nome == *nome).unwrap();
+            e.versao.unwrap().codec
+        })
+        .collect();
+    assert_eq!(esperados[1], H264, "Caio só tem H.264");
+    assert!(esperados[0] != esperados[2] || esperados[0] == H264);
 
-    // Cada quadro só vai para quem negociou o codec dele.
+    // Cada quadro só vai para quem recebe a versão dele.
     let emissor = transmissao.emissor();
-    let h264 = quadro_falso(1, true, 50_000);
-    let hevc = quadro_hevc(40_000);
-    let av1 = quadro_av1(30_000);
     for _ in 0..3 {
-        emissor.enviar(&h264);
-        emissor.enviar(&hevc);
-        emissor.enviar(&av1);
+        emissor.enviar(&quadro_falso(1, true, 50_000));
+        emissor.enviar(&quadro_hevc(40_000));
+        emissor.enviar(&quadro_av1(30_000));
         std::thread::sleep(Duration::from_millis(30));
     }
     assert!(
@@ -419,16 +490,239 @@ fn cada_pessoa_recebe_o_melhor_codec_que_os_dois_tem() {
             >= 3)),
         "faltou quadro"
     );
-    let codecs_recebidos: Vec<Vec<CodecDeVideo>> = recebidos
-        .iter()
-        .map(|r| r.lock().unwrap().iter().map(|(c, _)| *c).collect())
-        .collect();
-    assert!(codecs_recebidos[0].iter().all(|&c| c == H265));
-    assert!(codecs_recebidos[1].iter().all(|&c| c == H264));
-    assert!(codecs_recebidos[2].iter().all(|&c| c == Av1));
-    // H.264 e HEVC chegam inteiros; o AV1 chega com o mesmo conteúdo de imagem.
-    assert_eq!(recebidos[0].lock().unwrap()[0].1, hevc.dados.len());
-    assert_eq!(recebidos[1].lock().unwrap()[0].1, h264.dados.len());
-    assert!(recebidos[2].lock().unwrap()[0].1 >= 30_000);
-    assert_eq!(recepcoes[0].estado().codec, Some(H265));
+    for (chegou, esperado) in recebidos.iter().zip(&esperados) {
+        assert!(chegou.lock().unwrap().iter().all(|(c, _)| c == esperado));
+    }
+    assert_eq!(recepcoes[0].estado().codec, Some(esperados[0]));
+}
+
+#[test]
+fn encerrar_avisa_na_hora_e_diz_por_que() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    // Quem transmite encerra.
+    let (transmissao, recepcao, _) = dupla(&servidor);
+    let inicio = Instant::now();
+    drop(transmissao);
+    assert!(esperar(Duration::from_secs(3), || fim(&recepcao).is_some()));
+    assert_eq!(fim(&recepcao), Some(Causa::TransmissaoTerminou));
+    assert!(
+        inicio.elapsed() < Duration::from_secs(2),
+        "demorou {:?}",
+        inicio.elapsed()
+    );
+
+    // Quem transmite remove alguém; a transmissão segue para os outros.
+    let (transmissao, bia, _) = dupla(&servidor);
+    let (caio, _) = entrar(&servidor, &transmissao, "Caio");
+    let id = transmissao.espectadores()[0].id;
+    transmissao.remover(id);
+    assert!(esperar(Duration::from_secs(2), || fim(&bia).is_some()));
+    assert_eq!(fim(&bia), Some(Causa::Removido));
+    assert_eq!(fim(&caio), None);
+    // Remover não é falha.
+    assert!(transmissao.falhas().is_empty());
+
+    // Quem assiste sai: some da lista na hora.
+    drop(caio);
+    assert!(esperar(Duration::from_secs(2), || transmissao
+        .espectadores()
+        .is_empty()));
+}
+
+#[test]
+fn pausar_nao_deixa_sair_nada() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let (transmissao, recepcao, vistos) = dupla(&servidor);
+    let emissor = transmissao.emissor();
+    emissor.enviar(&quadro_falso(1, true, 20_000));
+    assert!(esperar(Duration::from_secs(3), || !vistos
+        .lock()
+        .unwrap()
+        .is_empty()));
+
+    transmissao.definir_imagem(SituacaoDaImagem::Pausada);
+    assert!(esperar(Duration::from_secs(1), || recepcao.estado().imagem
+        == SituacaoDaImagem::Pausada));
+    std::thread::sleep(Duration::from_millis(200));
+    let antes = (vistos.lock().unwrap().len(), recepcao.estado().bytes);
+    for n in 2..20 {
+        emissor.enviar(&quadro_falso(n, true, 20_000));
+        emissor.enviar_som(&Som {
+            dados: vec![0xFC, 1, 2].into(),
+            tempo_100ns: i64::from(n) * 200_000,
+        });
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let depois = (vistos.lock().unwrap().len(), recepcao.estado().bytes);
+    assert_eq!(antes, depois, "vazou imagem ou som durante a pausa");
+    assert_eq!(recepcao.estado().fase, FaseRecepcao::Conectada);
+
+    // Ao voltar, recomeça de um quadro-chave.
+    let _ = transmissao.quadro_chave_pedido();
+    transmissao.definir_imagem(SituacaoDaImagem::Ativa);
+    assert!(transmissao.quadro_chave_pedido());
+    emissor.enviar(&quadro_falso(30, false, 5_000));
+    emissor.enviar(&quadro_falso(31, true, 33_000));
+    let inteiro = quadro_falso(31, true, 33_000).dados.len();
+    assert!(esperar(Duration::from_secs(3), || vistos
+        .lock()
+        .unwrap()
+        .len()
+        > antes.0));
+    assert_eq!(vistos.lock().unwrap()[antes.0], inteiro);
+}
+
+#[test]
+fn cada_um_escolhe_a_propria_resolucao() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let (transmissao, bia, _) = dupla(&servidor);
+    let (caio, _) = entrar(&servidor, &transmissao, "Caio");
+    caio.escolher_resolucao(Some(Resolucao::P720));
+    assert!(esperar(Duration::from_secs(3), || caio.estado().resolucao
+        == Some(Resolucao::P720)));
+    assert_eq!(bia.estado().resolucao, Some(Resolucao::P1080));
+    assert_eq!(transmissao.versoes().len(), 2);
+    // Pedir mais do que quem transmite oferece dá o máximo dela.
+    caio.escolher_resolucao(Some(Resolucao::P1440));
+    assert!(esperar(Duration::from_secs(3), || caio.estado().resolucao
+        == Some(Resolucao::P1080)));
+    transmissao.definir_video(Resolucao::P720, 60);
+    assert!(esperar(Duration::from_secs(3), || {
+        bia.estado().resolucao == Some(Resolucao::P720) && transmissao.versoes().len() == 1
+    }));
+}
+
+#[test]
+fn todos_sabem_quem_entra_e_quem_sai() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let (transmissao, bia, _) = dupla(&servidor);
+    assert!(bia.acontecimentos().contains(&Acontecimento::Aceito));
+    let (caio, _) = entrar(&servidor, &transmissao, "Caio");
+    assert!(esperar(Duration::from_secs(2), || bia
+        .estado()
+        .pessoas
+        .len()
+        == 2));
+    let vistos = bia.acontecimentos();
+    // Quem ainda não foi aceito não tem o nome mostrado aos outros.
+    assert!(vistos.contains(&Acontecimento::Pedido(None)), "{vistos:?}");
+    assert!(vistos.contains(&Acontecimento::Entrou("Caio".into())));
+    assert_ne!(bia.estado().voce, caio.estado().voce);
+    drop(caio);
+    assert!(esperar(Duration::from_secs(2), || bia
+        .estado()
+        .pessoas
+        .len()
+        == 1));
+    assert!(
+        bia.acontecimentos()
+            .contains(&Acontecimento::Saiu("Caio".into()))
+    );
+    let aqui = transmissao.acontecimentos();
+    assert!(aqui.contains(&Acontecimento::Pedido(Some("Bia".into()))));
+    assert!(aqui.contains(&Acontecimento::Saiu("Caio".into())));
+}
+
+#[test]
+fn desenho_so_com_permissao() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let (transmissao, bia, _) = dupla(&servidor);
+    let id = transmissao.espectadores()[0].id;
+    let traco = |id| Comando::Comecar {
+        id,
+        forma: Forma::Lapis,
+        cor: [255, 0, 0],
+        espessura: 4,
+        em: [0.5, 0.5],
+        texto: String::new(),
+    };
+    // Bloqueada no começo, mesmo com permissão dada.
+    transmissao.definir_permissao(id, Permissao::Desenhar);
+    bia.desenhar("Bia", traco(1));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(transmissao.lousa().tracos.is_empty());
+
+    transmissao.definir_interacao(true);
+    assert!(esperar(Duration::from_secs(2), || bia.estado().permissao
+        == Permissao::Desenhar));
+    bia.desenhar("Bia", traco(2));
+    assert!(esperar(Duration::from_secs(2), || transmissao
+        .lousa()
+        .tracos
+        .len()
+        == 1));
+    assert_eq!(transmissao.lousa().tracos[0].autor, id);
+
+    // Só apontar: marca aparece, traço não.
+    transmissao.definir_permissao(id, Permissao::Apontar);
+    assert!(esperar(Duration::from_secs(2), || bia.estado().permissao
+        == Permissao::Apontar));
+    bia.desenhar("Bia", traco(3));
+    bia.desenhar(
+        "Bia",
+        Comando::Apontar {
+            em: [0.2, 0.2],
+            quadro: 0,
+        },
+    );
+    assert!(esperar(Duration::from_secs(1), || !transmissao
+        .lousa()
+        .marcas
+        .is_empty()));
+    assert_eq!(transmissao.lousa().tracos.len(), 1);
+
+    // Quem entra depois recebe o que já estava desenhado, e o de quem transmite vai a todos.
+    transmissao.desenhar("Ana", traco(1));
+    let (caio, _) = entrar(&servidor, &transmissao, "Caio");
+    assert!(esperar(Duration::from_secs(2), || caio
+        .lousa()
+        .tracos
+        .len()
+        == 2));
+    transmissao.desenhar("Ana", Comando::Limpar { autor: None });
+    assert!(esperar(Duration::from_secs(2), || caio
+        .lousa()
+        .tracos
+        .is_empty()
+        && bia.lousa().tracos.is_empty()));
+}
+
+#[test]
+fn recusado_nao_volta_com_outro_nome() {
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let transmissao = Transmissao::iniciar(config(&servidor, "Ana")).unwrap();
+    let mut c = config(&servidor, "Caio");
+    let pedir = |c: &ConfigConexao| {
+        Recepcao::conectar(&transmissao.convite(), c.clone(), Box::new(|_| {})).unwrap()
+    };
+    let recepcao = pedir(&c);
+    assert!(esperar(Duration::from_secs(10), || transmissao
+        .pedidos()
+        .len()
+        == 1));
+    transmissao.recusar(transmissao.pedidos()[0].id);
+    assert!(esperar(Duration::from_secs(5), || fim(&recepcao)
+        == Some(Causa::Recusado)));
+    c.nome = "Outra pessoa".into();
+    let de_novo = pedir(&c);
+    assert!(esperar(Duration::from_secs(10), || fim(&de_novo)
+        == Some(Causa::Recusado)));
+    assert!(transmissao.pedidos().is_empty());
+}
+
+#[test]
+fn convite_de_outra_pessoa_nao_e_respondido() {
+    // Alguém que conhece a sala mas não é quem fez o convite não consegue se passar por ela:
+    // aqui a transmissão responde com outra identidade e quem assiste ignora.
+    let servidor = Servidor::iniciar("127.0.0.1:0").unwrap();
+    let transmissao = Transmissao::iniciar(config(&servidor, "Ana")).unwrap();
+    let outra = Transmissao::iniciar(config(&servidor, "Eva")).unwrap();
+    // Segredo de uma com a identidade da outra: não é um convite de ninguém.
+    let misturado = format!("{}{}", &outra.convite()[..20], &transmissao.convite()[20..]);
+    let recepcao =
+        Recepcao::conectar(&misturado, config(&servidor, "Bia"), Box::new(|_| {})).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(recepcao.estado().fase, FaseRecepcao::Procurando);
+    assert!(transmissao.pedidos().is_empty() && outra.pedidos().is_empty());
 }
