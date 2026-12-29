@@ -22,8 +22,8 @@ chmod +x "$app/Contents/MacOS/stream"
 sed "s/VERSAO/$versao/g" "$aqui/Info.plist" > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 cp "$aqui/Stream.icns" "$app/Contents/Resources/Stream.icns"
-# O Stream.icon (Xcode 26 ou mais novo) traz as versões clara, escura e colorida, que o macOS 26
-# escolhe conforme a aparência do Dock. Sem ele, vale o Stream.icns em qualquer aparência.
+# Com o Stream.icon (Xcode 26 ou mais novo), o macOS 26 cria as versões colorida e transparente do
+# logo conforme a aparência escolhida para o Dock. Sem ele, vale o Stream.icns em qualquer uma.
 icones="$trabalho/icones"
 mkdir -p "$icones"
 if xcrun actool "$aqui/Stream.icon" --compile "$icones" --app-icon Stream \

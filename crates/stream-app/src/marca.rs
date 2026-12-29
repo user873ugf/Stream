@@ -1,7 +1,11 @@
-//! A marca do Stream: duas curvas abertas em volta de uma cápsula cheia. É calculada, e não
-//! guardada como imagem, para sair nítida em qualquer tamanho e na cor que a barra pedir.
+//! Os dois desenhos do Stream, calculados, e não guardados como imagem, para saírem nítidos em
+//! qualquer tamanho:
 //!
-//! As medidas são as do desenho original, de 512 × 512. Os arquivos dos instaladores saem daqui:
+//! - a marca (`marca`), duas curvas abertas em volta de uma cápsula, para as barras do sistema: uma
+//!   cor só, a que a barra pedir. Medidas do desenho original, de 512 × 512;
+//! - o logo (`logo`), dois retângulos que se cruzam, para o programa em si.
+//!
+//! Os arquivos dos instaladores saem daqui:
 //! `cargo run -p stream-app --example gerar_icones`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,19 +86,57 @@ pub fn marca(lado: u32, cor: Cor, miolo: Miolo) -> Vec<u8> {
     })
 }
 
-/// A marca preta num quadrado branco de cantos redondos, para onde o ícone é fixo e pode cair em
-/// qualquer fundo. `margem` é a parte do lado que fica vazia em cada borda.
+/// Medidas do logo, no desenho original de 1024 × 1024: dois retângulos iguais, de cantos redondos,
+/// cheios onde um cobre o outro.
+#[allow(dead_code)]
+mod medidas_do_logo {
+    pub const DESENHO: f32 = 1024.0;
+    pub const CENTROS: [(f32, f32); 2] = [(639.0, 444.0), (385.0, 579.0)];
+    pub const MEIA_LARGURA: f32 = 274.0;
+    pub const MEIA_ALTURA: f32 = 154.0;
+    pub const RAIO: f32 = 88.0;
+    pub const TRACO: f32 = 38.0;
+}
+
+/// Como `caixa`, com os cantos de cima à direita e de baixo à esquerda um pouco mais retos, como
+/// no desenho do logo (`curva` 2 é um círculo; menos que isso, mais reto).
+#[allow(dead_code)]
+fn caixa_do_logo(x: f32, y: f32, encolher: f32, curva: f32) -> f32 {
+    use medidas_do_logo::{MEIA_ALTURA, MEIA_LARGURA, RAIO};
+    let raio = RAIO - encolher;
+    let dx = x.abs() - MEIA_LARGURA + RAIO;
+    let dy = y.abs() - MEIA_ALTURA + RAIO;
+    let curva = if x * y < 0.0 { curva } else { 2.0 };
+    let canto = (dx.max(0.0).powf(curva) + dy.max(0.0).powf(curva)).powf(1.0 / curva);
+    dx.max(dy).min(0.0) + canto - raio
+}
+
+/// Distância até a borda do logo; negativa por dentro.
+#[allow(dead_code)]
+fn distancia_do_logo(x: f32, y: f32, traco: f32) -> f32 {
+    let [(a, anel_a), (b, anel_b)] = medidas_do_logo::CENTROS.map(|(cx, cy)| {
+        let (x, y) = (x - cx, y - cy);
+        let fora = caixa_do_logo(x, y, 0.0, 1.9);
+        (fora, fora.max(-caixa_do_logo(x, y, traco, 1.8)))
+    });
+    anel_a.min(anel_b).min(a.max(b))
+}
+
+/// O logo do programa: branco num quadrado preto de cantos redondos. É o ícone do executável, dos
+/// atalhos e dos instaladores. `margem` é a parte do lado que fica vazia em cada borda.
 #[allow(dead_code)] // Só o exemplo `gerar_icones` usa.
-pub fn quadro(lado: u32, margem: f32) -> Vec<u8> {
+pub fn logo(lado: u32, margem: f32) -> Vec<u8> {
     let total = lado as f32;
     let placa = total * (1.0 - 2.0 * margem);
-    let escala = placa * 0.78 / DESENHO;
-    let traco = MEIO_TRACO.max(0.6 / escala);
+    let escala = placa / medidas_do_logo::DESENHO;
+    // Em tamanhos pequenos o traço engrossa para dentro, até um pixel.
+    let traco = medidas_do_logo::TRACO.max(1.0 / escala);
+    let borda = total * margem;
     pintar(lado, |x, y| {
-        let (x, y) = (x - total / 2.0, y - total / 2.0);
-        let fundo = cobertura(caixa(x, y, placa / 2.0, placa / 2.0, placa * 0.225));
-        let d = distancia(x / escala + MEIO, y / escala + MEIO, traco, Miolo::Capsula) * escala;
-        let tom = ((1.0 - cobertura(d)) * 255.0).round() as u8;
+        let (cx, cy) = (x - total / 2.0, y - total / 2.0);
+        let fundo = cobertura(caixa(cx, cy, placa / 2.0, placa / 2.0, placa * 0.225));
+        let d = distancia_do_logo((x - borda) / escala, (y - borda) / escala, traco) * escala;
+        let tom = (cobertura(d) * 255.0).round() as u8;
         [tom, tom, tom, (fundo * 255.0).round() as u8]
     })
 }
@@ -148,5 +190,23 @@ mod testes {
         let coluna = |x: usize| (0..16).map(|y| m[(y * 16 + x) * 4 + 3]).max();
         assert!(coluna(0) > Some(180));
         assert!(coluna(5) > Some(180));
+    }
+
+    #[test]
+    fn o_logo_segue_o_desenho_original() {
+        let m = logo(1024, 0.0);
+        let branco = |x: usize, y: usize| m[(y * 1024 + x) * 4] > 127;
+        // Pontos lidos na imagem que a pessoa mandou: os dois contornos e o meio cheio.
+        for (x, y) in [(366, 400), (911, 400), (112, 600), (657, 600), (512, 512)] {
+            assert!(branco(x, y), "faltou {x},{y}");
+        }
+        for (x, y) in [(600, 292), (300, 731), (863, 300), (166, 725)] {
+            assert!(branco(x, y), "faltou {x},{y}");
+        }
+        for (x, y) in [(512, 200), (404, 400), (640, 400), (300, 600), (865, 299)] {
+            assert!(!branco(x, y), "sobrou {x},{y}");
+        }
+        // Canto transparente e fundo preto.
+        assert_eq!((m[3], m[(20 * 1024 + 512) * 4 + 3]), (0, 255));
     }
 }

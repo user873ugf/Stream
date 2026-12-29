@@ -11,7 +11,7 @@ use std::io::{Cursor, Error, Result};
 use std::path::Path;
 
 fn png(lado: u32, margem: f32) -> Result<Vec<u8>> {
-    let imagem = image::RgbaImage::from_raw(lado, lado, marca::quadro(lado, margem))
+    let imagem = image::RgbaImage::from_raw(lado, lado, marca::logo(lado, margem))
         .ok_or_else(|| Error::other("tamanho errado"))?;
     let mut saida = Cursor::new(Vec::new());
     imagem
