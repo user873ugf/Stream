@@ -10,6 +10,9 @@ repository.workspace = true
 [dependencies]
 # Opus em Rust puro: sem C, sem CMake, sem biblioteca do sistema.
 opus-pure = "0.2.6"
+stream-core.workspace = true
+# Lê os sons de aviso que a pessoa escolhe (WAV, MP3 e OGG), em Rust puro.
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm", "mp3", "ogg", "vorbis"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

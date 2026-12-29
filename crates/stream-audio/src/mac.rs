@@ -28,6 +28,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType,
 };
 use stream_capture::mac::{Fluxo, conteudo, filtro_do_monitor, texto_do_erro};
+use stream_core::nome_amigavel;
 
 use crate::{AppComSom, CANAIS, Controle, ErroAudio, FonteDeSom, TAXA, amostras_em_100ns};
 
@@ -68,7 +69,7 @@ pub fn listar_aplicativos() -> Result<Vec<AppComSom>, ErroAudio> {
                 continue;
             };
             let pid = app.processID() as u32;
-            let nome = app.applicationName().to_string();
+            let nome = nome_amigavel(&app.applicationName().to_string());
             if pid == meu_pid || nome.is_empty() || apps.iter().any(|a| a.pid == pid) {
                 continue;
             }
@@ -92,7 +93,10 @@ pub fn processo_da_janela(janela: isize) -> Option<(u32, String)> {
             .iter()
             .find(|j| j.windowID() as isize == janela)?;
         let app = janela.owningApplication()?;
-        Some((app.processID() as u32, app.applicationName().to_string()))
+        Some((
+            app.processID() as u32,
+            nome_amigavel(&app.applicationName().to_string()),
+        ))
     }
 }
 
@@ -218,14 +222,14 @@ pub fn capturar(
             .or_else(|| monitores.iter().next())
             .ok_or("o macOS não mostrou nenhum monitor")?;
         let (apps, descricao): (Vec<Retained<SCRunningApplication>>, String) = match fonte {
-            FonteDeSom::PcInteiro => (Vec::new(), "Som do Mac inteiro, menos o Stream".into()),
+            FonteDeSom::PcInteiro => (Vec::new(), String::new()),
             FonteDeSom::Aplicativo { pid } => {
                 let app = conteudo
                     .applications()
                     .iter()
                     .find(|a| a.processID() as u32 == pid)
                     .ok_or("o aplicativo fechou ou não tem janela aberta")?;
-                let descricao = format!("Som de {}", app.applicationName());
+                let descricao = nome_amigavel(&app.applicationName().to_string());
                 (vec![app], descricao)
             }
         };

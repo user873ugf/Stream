@@ -11,6 +11,7 @@
 //!
 //! Na primeira vez o macOS pede permissão de "Gravação de Tela"; sem ela a lista vem com erro.
 
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,9 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{NSScreen, NSView, NSWindowSharingType};
+use objc2_app_kit::{
+    NSBitmapFormat, NSBitmapImageRep, NSRunningApplication, NSScreen, NSView, NSWindowSharingType,
+};
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFString, CFType};
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID,
@@ -39,9 +42,11 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
+use stream_core::nome_amigavel;
+
 use crate::{
-    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
-    Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Icone,
+    JanelaNaCaptura, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
 };
 
 /// A prévia não precisa de mais que isto (economiza processador em 4K a 60 quadros/s).
@@ -81,6 +86,11 @@ const SEM_PERMISSAO: &str = "o macOS não deixou o Stream ver a tela. Abra Ajust
 
 /// O que pode ser capturado agora (pergunta ao sistema e espera a resposta).
 pub fn conteudo() -> Result<Retained<SCShareableContent>, ErroCaptura> {
+    conteudo_com(true)
+}
+
+/// `so_na_tela`: sem as janelas minimizadas ou de outras mesas.
+fn conteudo_com(so_na_tela: bool) -> Result<Retained<SCShareableContent>, ErroCaptura> {
     if !suportado() {
         return Err(ErroCaptura::NaoSuportado);
     }
@@ -107,7 +117,7 @@ pub fn conteudo() -> Result<Retained<SCShareableContent>, ErroCaptura> {
     // SAFETY: o bloco é válido e o sistema guarda uma referência a ele até chamá-lo.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            true, true, &bloco,
+            true, so_na_tela, &bloco,
         );
     }
     match recebe.recv_timeout(ESPERA) {
@@ -141,13 +151,12 @@ fn escala_do_monitor(id: CGDirectDisplayID) -> f64 {
     }
 }
 
-/// Janelas que valem a pena mostrar: normais (camada 0), na tela, com título, de outro app.
+/// Janelas que valem a pena mostrar: normais (camada 0), com título, de outro app.
 fn janela_listavel(janela: &SCWindow) -> bool {
     // SAFETY: leituras simples de propriedades de um SCWindow válido.
     unsafe {
         let frame = janela.frame();
         janela.windowLayer() == 0
-            && janela.isOnScreen()
             && frame.size.width >= 40.0
             && frame.size.height >= 40.0
             && janela
@@ -160,7 +169,7 @@ fn janela_listavel(janela: &SCWindow) -> bool {
 }
 
 pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
-    let conteudo = conteudo()?;
+    let conteudo = conteudo_com(false)?;
     let principal = CGMainDisplayID();
     let mut fontes = Vec::new();
     // SAFETY: leituras simples de propriedades de objetos válidos do ScreenCaptureKit.
@@ -172,15 +181,12 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
             let id = monitor.displayID();
             let (l, a) =
                 pixels_do_monitor(id).unwrap_or((monitor.width() as u32, monitor.height() as u32));
-            let mut detalhe = format!("{l} × {a}");
-            if id == principal {
-                detalhe.push_str(" · principal");
-            }
-            fontes.push(Fonte {
-                id: FonteId::Monitor(id as isize),
-                nome: format!("Monitor {}", n + 1),
-                detalhe,
-            });
+            fontes.push(Fonte::monitor(
+                id as isize,
+                format!("Monitor {}", n + 1),
+                Some((l, a)),
+                id == principal,
+            ));
         }
         for janela in conteudo.windows().iter() {
             if !janela_listavel(&janela) {
@@ -191,14 +197,95 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
                 .owningApplication()
                 .map(|a| a.applicationName().to_string())
                 .unwrap_or_default();
-            fontes.push(Fonte {
-                id: FonteId::Janela(janela.windowID() as isize),
-                nome: titulo,
-                detalhe: app,
-            });
+            fontes.push(Fonte::janela(
+                janela.windowID() as isize,
+                titulo,
+                nome_amigavel(&app),
+                !janela.isOnScreen(),
+            ));
         }
     }
     Ok(fontes)
+}
+
+/// Ícone do aplicativo dono da janela.
+pub fn icone(janela: isize) -> Option<Icone> {
+    let conteudo = conteudo_com(false).ok()?;
+    // SAFETY: leituras simples de propriedades de objetos válidos.
+    let pid = unsafe {
+        conteudo
+            .windows()
+            .iter()
+            .find(|j| j.windowID() as isize == janela)?
+            .owningApplication()?
+            .processID()
+    };
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+    let tiff = app.icon()?.TIFFRepresentation()?;
+    let versoes = NSBitmapImageRep::imageRepsWithData(&tiff);
+    let mut melhor: Option<Icone> = None;
+    for versao in versoes.iter() {
+        let Ok(versao) = versao.downcast::<NSBitmapImageRep>() else {
+            continue;
+        };
+        let Some(icone) = pixels(&versao) else {
+            continue;
+        };
+        // O menor com pelo menos 48 pixels, ou o maior que houver.
+        let melhora = melhor.as_ref().is_none_or(|m| {
+            if m.largura < 48 {
+                icone.largura > m.largura
+            } else {
+                icone.largura >= 48 && icone.largura < m.largura
+            }
+        });
+        if melhora {
+            melhor = Some(icone);
+        }
+    }
+    melhor
+}
+
+/// Copia um bitmap de 8 bits por canal, RGBA intercalado. Outros formatos ficam sem ícone.
+fn pixels(imagem: &NSBitmapImageRep) -> Option<Icone> {
+    let (l, a) = (imagem.pixelsWide(), imagem.pixelsHigh());
+    let linha = imagem.bytesPerRow();
+    let formato = imagem.bitmapFormat();
+    if !(1..=1024).contains(&l)
+        || !(1..=1024).contains(&a)
+        || imagem.bitsPerSample() != 8
+        || imagem.samplesPerPixel() != 4
+        || imagem.isPlanar()
+        || formato.contains(NSBitmapFormat::AlphaFirst)
+        || linha < l * 4
+    {
+        return None;
+    }
+    let (l, a, linha) = (l as usize, a as usize, linha as usize);
+    let dados = NonNull::new(imagem.bitmapData())?;
+    // SAFETY: o NSBitmapImageRep diz que tem `a` linhas de `linha` bytes a partir de `dados`,
+    // que valem enquanto `imagem` existir; copiamos agora.
+    let dados = unsafe { std::slice::from_raw_parts(dados.as_ptr(), linha * a) };
+    let premultiplicado = !formato.contains(NSBitmapFormat::AlphaNonpremultiplied);
+    let mut rgba = Vec::with_capacity(l * a * 4);
+    for y in 0..a {
+        for p in dados[y * linha..y * linha + l * 4].as_chunks::<4>().0 {
+            let alfa = u32::from(p[3]);
+            let cor = |c: u8| {
+                if premultiplicado && alfa > 0 {
+                    (u32::from(c) * 255 / alfa).min(255) as u8
+                } else {
+                    c
+                }
+            };
+            rgba.extend_from_slice(&[cor(p[0]), cor(p[1]), cor(p[2]), p[3]]);
+        }
+    }
+    Some(Icone {
+        largura: l as u32,
+        altura: a as u32,
+        rgba,
+    })
 }
 
 /// `janela` é o `NSView` da janela do app (o que o eframe dá como identificador nativo).

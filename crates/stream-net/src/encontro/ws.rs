@@ -33,6 +33,16 @@ const INTERVALO_DE_PING: Duration = Duration::from_secs(20);
 
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
+/// Maior mensagem aceita do servidor ou do relay. Um SDP cifrado tem poucos kB; sem limite, um
+/// relay com defeito poderia encher a memória.
+const MAX_MENSAGEM: usize = 256 * 1024;
+
+fn limites() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_MENSAGEM))
+        .max_frame_size(Some(MAX_MENSAGEM))
+}
+
 /// Abre a conexão WebSocket (com TLS se for `wss://`).
 fn conectar(url: &str) -> Result<Ws, String> {
     // O rustls precisa saber qual criptografia usar no processo (usamos a do aws-lc). Se outra
@@ -63,8 +73,9 @@ fn conectar(url: &str) -> Result<Ws, String> {
                     .map_err(|e| e.to_string())?;
                 tcp.set_write_timeout(Some(PRAZO_PARA_CONECTAR))
                     .map_err(|e| e.to_string())?;
-                let (mut ws, _) = tungstenite::client_tls_with_config(pedido, tcp, None, None)
-                    .map_err(|e| format!("{host} não aceitou a conexão: {e}"))?;
+                let (mut ws, _) =
+                    tungstenite::client_tls_with_config(pedido, tcp, Some(limites()), None)
+                        .map_err(|e| format!("{host} não aceitou a conexão: {e}"))?;
                 // No próprio socket: no Windows, o prazo não vale para cópias (`try_clone`).
                 let socket = match ws.get_mut() {
                     MaybeTlsStream::Plain(s) => s,

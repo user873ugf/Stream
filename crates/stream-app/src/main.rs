@@ -3,12 +3,28 @@
 // No Windows, em release, não abre o console preto junto com a janela.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app;
+mod arquivos;
 mod assistir;
+mod barra;
+mod botoes;
+mod chave;
 mod configuracoes;
+mod desenho;
+mod editor;
+mod erros;
+mod icone_da_barra;
+mod lista;
+mod medidas;
+mod overlays;
 mod perfil;
 mod pip;
-mod tela_inicial;
+mod sons;
+mod temas;
+mod textos;
+mod transmissor;
 mod transmitir;
+mod visual;
 
 use eframe::egui;
 use stream_core::APP_NAME;
@@ -61,17 +77,32 @@ fn anotar_erros() {
 
 fn main() -> eframe::Result {
     anotar_erros();
-    let opcoes = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_inner_size(TAMANHO_INICIAL_DA_JANELA)
-            .with_min_inner_size(TAMANHO_MINIMO_DA_JANELA),
-        ..Default::default()
+    // Um tema ilegível nunca tranca a pessoa: com este argumento (ou Ctrl+Shift+T) o app abre
+    // com o tema de fábrica.
+    let tema_padrao = std::env::args().any(|a| a == "--tema-padrao");
+    let janela = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id("stream")
+        .with_inner_size(TAMANHO_INICIAL_DA_JANELA)
+        .with_min_inner_size(TAMANHO_MINIMO_DA_JANELA)
+        // Os overlays são transparentes, e o egui decide isso pela janela principal. Ela mesma é
+        // pintada inteira.
+        .with_transparent(true);
+    // A barra é do app. No macOS ela fica por baixo dos botões do sistema.
+    let janela = if cfg!(target_os = "macos") {
+        janela
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false)
+    } else {
+        janela.with_decorations(false)
     };
-
     eframe::run_native(
         APP_NAME,
-        opcoes,
-        Box::new(|cc| Ok(Box::new(tela_inicial::TelaInicial::new(cc)))),
+        eframe::NativeOptions {
+            viewport: janela,
+            ..Default::default()
+        },
+        Box::new(move |cc| Ok(Box::new(app::App::novo(cc, tema_padrao)))),
     )
 }

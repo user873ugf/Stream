@@ -1,6 +1,7 @@
 //! Lado de quem assiste: entra na sala do convite, pede para entrar, espera a aprovação e
 //! recebe o vídeo e o som pela conexão direta.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -9,14 +10,20 @@ use std::time::{Duration, Instant};
 
 use str0m::change::SdpOffer;
 
+use crate::avisos::{self, Acontecimento, Aviso, Participante, SituacaoDaImagem};
+use crate::desenho::{Comando, Lousa, Permissao};
 use crate::encontro::convite::{Convite, hex, resumo};
 use crate::encontro::cripto::{self, Efemera, b64, de_b64_32};
-use crate::encontro::protocolo::{Mensagem, limpar_nome};
+use crate::encontro::protocolo::{Mensagem, Recusa};
 use crate::encontro::{Canal, SituacaoEncontro};
+use crate::nomes::limpar_nome;
+use crate::porta::Roteador;
 use crate::sessao::{
-    self, Compartilhado, Entrada, EstadoSessao, Papel, Sessao, Sockets, TAMANHO_DA_FILA, travar,
+    self, Compartilhado, Entrada, EstadoSessao, Papel, Pontas, Sessao, Sockets, TAMANHO_DA_FILA,
+    travar,
 };
-use crate::{CodecDeVideo, ConfigConexao, ErroRede, Pessoa};
+use crate::transmissao::{AUTOR_ANFITRIAO, cifrar_diagnostico, ler_diagnostico};
+use crate::{Causa, CodecDeVideo, ConfigConexao, ErroRede, Pessoa, Resolucao};
 
 /// De quanto em quanto tempo repetir o pedido (e a resposta) enquanto não há notícia.
 const REPETIR: Duration = Duration::from_secs(4);
@@ -57,8 +64,8 @@ pub enum FaseRecepcao {
     Conectando,
     /// Conexão direta e cifrada aberta.
     Conectada,
-    /// Acabou (o texto diz por quê).
-    Encerrada(String),
+    /// Acabou, com a causa.
+    Encerrada(ErroRede),
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +77,20 @@ pub struct EstadoRecepcao {
     pub codigo_seguranca: Option<String>,
     /// Codec do vídeo que está chegando.
     pub codec: Option<CodecDeVideo>,
+    /// O que quem transmite disse da imagem (ativa, pausada, parada).
+    pub imagem: SituacaoDaImagem,
+    /// Conectada, mas sem nenhum sinal de quem transmite há alguns segundos.
+    pub sem_sinal: bool,
+    /// Resolução que está vindo e se é menor que a pedida por falta de versão livre.
+    pub resolucao: Option<Resolucao>,
+    pub limitada: bool,
+    /// Maior resolução que quem transmite oferece.
+    pub maximo: Option<Resolucao>,
+    /// O que esta pessoa pode desenhar agora.
+    pub permissao: Permissao,
+    /// Todos os que estão assistindo, e o número desta pessoa na lista.
+    pub pessoas: Vec<Participante>,
+    pub voce: u64,
     pub quadros: u64,
     pub bytes: u64,
 }
@@ -87,6 +108,69 @@ struct Info {
     fase: Option<FaseRecepcao>,
     anfitriao: Option<Pessoa>,
     encontro: SituacaoEncontro,
+    imagem: SituacaoDaImagem,
+    resolucao: Option<Resolucao>,
+    limitada: bool,
+    maximo: Option<Resolucao>,
+    permissao: Permissao,
+    pessoas: Vec<Participante>,
+    voce: u64,
+    lousa: Lousa,
+    acontecimentos: VecDeque<Acontecimento>,
+}
+
+impl Info {
+    fn acontecer(&mut self, o_que: Acontecimento) {
+        if self.acontecimentos.len() >= 50 {
+            self.acontecimentos.pop_front();
+        }
+        self.acontecimentos.push_back(o_que);
+    }
+
+    /// Um aviso de quem transmite, na thread da sessão.
+    fn tratar_aviso(&mut self, aviso: Aviso) {
+        match aviso {
+            Aviso::Vivo { imagem } => self.imagem = imagem,
+            Aviso::Pessoas { voce, lista } => {
+                self.voce = voce;
+                self.pessoas = lista
+                    .into_iter()
+                    .take(crate::MAX_ESPECTADORES)
+                    .map(|p| Participante {
+                        id: p.id,
+                        nome: limpar_nome(&p.nome),
+                        resumo: p.resumo.chars().take(9).collect(),
+                    })
+                    .collect();
+            }
+            Aviso::Entrou { nome } => self.acontecer(Acontecimento::Entrou(limpar_nome(&nome))),
+            Aviso::Saiu { nome } => self.acontecer(Acontecimento::Saiu(limpar_nome(&nome))),
+            Aviso::Pedido => self.acontecer(Acontecimento::Pedido(None)),
+            Aviso::Versao {
+                linhas,
+                limitada,
+                maximo,
+            } => {
+                self.maximo = maximo.and_then(Resolucao::de_linhas);
+                self.resolucao = Resolucao::de_linhas(linhas);
+                self.limitada = limitada;
+            }
+            Aviso::Permissao { permissao } => self.permissao = permissao,
+            Aviso::Desenho {
+                autor,
+                nome,
+                comando,
+            } => {
+                if let Some(comando) = comando.conferir() {
+                    let nome = limpar_nome(&nome);
+                    self.lousa
+                        .aplicar(autor, &nome, &comando, autor == AUTOR_ANFITRIAO);
+                }
+            }
+            // Só quem assiste manda a escolha; o fim é tratado pela sessão.
+            Aviso::Resolucao { .. } | Aviso::Fim { .. } => {}
+        }
+    }
 }
 
 #[derive(Default)]
@@ -139,7 +223,7 @@ impl Recepcao {
                     &info_t,
                     &controle_t,
                 ) {
-                    travar(&estado_t).fim = Some(e.0);
+                    travar(&estado_t).fim = Some(e);
                 }
             })?;
         Ok(Self {
@@ -164,6 +248,17 @@ impl Recepcao {
             encontro: info.encontro.clone(),
             codigo_seguranca: estado.codigo_seguranca,
             codec: estado.codec,
+            imagem: info.imagem,
+            sem_sinal: estado.conectada
+                && estado
+                    .ultimo_sinal
+                    .is_some_and(|t| t.elapsed() > avisos::SEM_SINAL),
+            resolucao: info.resolucao,
+            limitada: info.limitada,
+            maximo: info.maximo,
+            permissao: info.permissao,
+            pessoas: info.pessoas.clone(),
+            voce: info.voce,
             quadros: estado.quadros,
             bytes: estado.bytes,
         }
@@ -175,6 +270,52 @@ impl Recepcao {
             let _ = fila.try_send(Entrada::PedirChave);
         }
     }
+
+    fn avisar(&self, aviso: Aviso) {
+        if let Some(fila) = &travar(&self.controle).fila {
+            let _ = fila.try_send(Entrada::Aviso(aviso));
+        }
+    }
+
+    /// Escolhe a resolução só desta pessoa (`None` = automático).
+    pub fn escolher_resolucao(&self, resolucao: Option<Resolucao>) {
+        self.avisar(Aviso::Resolucao {
+            linhas: resolucao.map(Resolucao::linhas),
+        });
+    }
+
+    /// Aponta ou desenha na imagem, se quem transmite permitir. Quem desenha vê na hora; quem
+    /// transmite confere a permissão e repassa aos outros.
+    pub fn desenhar(&self, nome: &str, comando: Comando) {
+        let Some(comando) = comando.conferir() else {
+            return;
+        };
+        {
+            let mut info = travar(&self.info);
+            if info.permissao < comando.exige() {
+                return;
+            }
+            let voce = info.voce;
+            info.lousa.aplicar(voce, nome, &comando, false);
+        }
+        self.avisar(Aviso::Desenho {
+            autor: 0,
+            nome: String::new(),
+            comando,
+        });
+    }
+
+    /// O que está desenhado agora.
+    pub fn lousa(&self) -> Lousa {
+        let mut info = travar(&self.info);
+        info.lousa.envelhecer();
+        info.lousa.clone()
+    }
+
+    /// O que aconteceu na sala desde a última chamada.
+    pub fn acontecimentos(&self) -> Vec<Acontecimento> {
+        travar(&self.info).acontecimentos.drain(..).collect()
+    }
 }
 
 impl Drop for Recepcao {
@@ -183,7 +324,7 @@ impl Drop for Recepcao {
             let mut controle = travar(&self.controle);
             controle.cancelada = true;
             if let Some(fila) = &controle.fila {
-                let _ = fila.try_send(Entrada::Parar("você saiu".into()));
+                let _ = fila.try_send(Entrada::Parar(Causa::VoceSaiu));
             }
         }
         if let Some(t) = self.thread.take() {
@@ -238,6 +379,8 @@ fn rodar(
         eu: hex(&cripto::aleatorio::<8>()),
         canal: Canal::abrir(&config.encontro, &convite.sala)?,
     };
+    // Procura o roteador enquanto espera ser aceito.
+    let roteador = config.abrir_porta.then(Roteador::procurar);
     let efemera = Efemera::nova();
     let pedido = sala.selar(&Mensagem::Pedido {
         de: sala.eu.clone(),
@@ -261,19 +404,20 @@ fn rodar(
             ultimo_envio = Some(Instant::now());
         }
         if anfitriao.is_none() && inicio.elapsed() > PRAZO_SEM_RESPOSTA {
-            return Err(ErroRede(match situacao.erro {
-                Some(erro) if situacao.conectados == 0 => {
-                    format!("não deu para chegar ao meio de encontro: {erro}")
-                }
-                _ => "ninguém respondeu ao convite (confira o código, se a transmissão está \
-                      aberta e se os dois usam o mesmo modo de encontro nas Configurações)"
-                    .into(),
-            }));
+            return Err(if situacao.conectados == 0 {
+                ErroRede::nova(Causa::SemEncontro, situacao.erro.unwrap_or_default())
+            } else {
+                Causa::SemResposta.into()
+            });
         }
         let Some((mensagem, identidade)) = sala.receber(Duration::from_millis(100)) else {
             continue;
         };
-        // Depois da primeira resposta, só vale o que vier da mesma identidade.
+        // O convite diz de quem ele é: qualquer outra identidade na sala é ignorada.
+        if !convite.e_de(&identidade) {
+            continue;
+        }
+        // Depois da primeira resposta, só vale o que vier da mesma abertura do app.
         if anfitriao
             .as_ref()
             .is_some_and(|(de, id)| *de != mensagem.de() || *id != identidade)
@@ -293,10 +437,17 @@ fn rodar(
                 i.fase = Some(FaseRecepcao::Esperando);
             }
             Mensagem::Recusado { motivo, .. } => {
-                return Err(ErroRede(format!("não entrou: {motivo}")));
+                return Err(match motivo {
+                    Recusa::Recusado => Causa::Recusado.into(),
+                    Recusa::Cheia => Causa::Cheia.into(),
+                    Recusa::Erro => ErroRede {
+                        lado: crate::Lado::Outro,
+                        ..ErroRede::interno("erro no PC de quem transmite")
+                    },
+                });
             }
             Mensagem::Encerrada { .. } if anfitriao.is_some() => {
-                return Err(ErroRede("a transmissão terminou".into()));
+                return Err(Causa::TransmissaoTerminou.into());
             }
             Mensagem::Aceito {
                 de,
@@ -304,6 +455,7 @@ fn rodar(
                 efemera: efemera_dele,
                 efemera_do_pedido,
                 oferta,
+                diagnostico,
                 ..
             } if de_b64_32(&efemera_do_pedido) == Some(efemera.publica) => {
                 let Some(efemera_dele) = de_b64_32(&efemera_dele) else {
@@ -314,31 +466,35 @@ fn rodar(
                     let mut i = travar(info);
                     i.anfitriao = Some(pessoa(&nome));
                     i.fase = Some(FaseRecepcao::Conectando);
+                    i.acontecer(Acontecimento::Aceito);
                 }
-                break (de, efemera_dele, oferta);
+                break (de, efemera_dele, oferta, diagnostico);
             }
             _ => {}
         }
     };
-    let (de_anfitriao, efemera_dele, oferta) = aceito;
+    let (de_anfitriao, efemera_dele, oferta, diagnostico) = aceito;
     let identidade_anfitriao = anfitriao.map(|(_, id)| id).unwrap_or_default();
 
     // 2. Abrir a oferta (só esta ponta consegue) e responder.
     let chave = efemera.chave_do_par(&efemera_dele, &convite.sala)?;
     let oferta = SdpOffer::from_sdp_string(&chave.decifrar(&oferta)?)
-        .map_err(|e| ErroRede(format!("oferta inválida: {e}")))?;
+        .map_err(|e| ErroRede::interno(format!("oferta inválida: {e}")))?;
     let mut rtc = sessao::nova_rtc(&config.codecs());
     let (fila, recebe) = mpsc::sync_channel(TAMANHO_DA_FILA);
-    let sockets = Sockets::abrir(&mut rtc, &fila, config.usar_stun)?;
+    let outro_diagnostico = diagnostico.and_then(|d| ler_diagnostico(&chave, &d));
+    let (sockets, meu_diagnostico) =
+        Sockets::abrir(&mut rtc, &fila, config.usar_stun, roteador.as_ref())?;
     let resposta = rtc
         .sdp_api()
         .accept_offer(oferta)
-        .map_err(|e| ErroRede(format!("não deu para aceitar a oferta: {e}")))?;
+        .map_err(|e| ErroRede::interno(format!("não deu para aceitar a oferta: {e}")))?;
     let resposta = sala.selar(&Mensagem::Resposta {
         de: sala.eu.clone(),
         para: de_anfitriao.clone(),
         efemera_do_aceito: b64(&efemera_dele),
         resposta: chave.cifrar(&resposta.to_sdp_string()),
+        diagnostico: cifrar_diagnostico(&chave, &meu_diagnostico),
     });
     sala.canal.enviar(&resposta);
 
@@ -382,7 +538,17 @@ fn rodar(
             ao_receber,
             ao_receber_som,
         },
+        Pontas {
+            minha_identidade: config.identidade.publica(),
+            outra_identidade: identidade_anfitriao,
+            meu_diagnostico,
+            outro_diagnostico,
+        },
         Arc::clone(estado),
+        Box::new({
+            let info = Arc::clone(info);
+            move |aviso| travar(&info).tratar_aviso(aviso)
+        }),
     );
     sessao.rodar(recebe);
     fim.store(true, Ordering::Relaxed);
@@ -418,9 +584,7 @@ fn vigiar_sala(
             && de == de_anfitriao
             && identidade == identidade_anfitriao
         {
-            let _ = fila.try_send(Entrada::Parar(
-                "quem transmitia encerrou a transmissão".into(),
-            ));
+            let _ = fila.try_send(Entrada::Parar(Causa::TransmissaoTerminou));
         }
     }
     let saiu = sala.selar(&Mensagem::Saiu {

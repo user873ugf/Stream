@@ -19,10 +19,41 @@ stream-audio.workspace = true
 stream-encode.workspace = true
 stream-decode.workspace = true
 stream-net.workspace = true
+stream-tema.workspace = true
 eframe.workspace = true
 raw-window-handle = "0.6"
+# Idioma do sistema.
+sys-locale = "0.3"
+# Confere as fontes que a pessoa escolhe.
+ttf-parser = "0.25"
+# Imagem de fundo do tema: só os dois formatos aceitos.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Janela do sistema para escolher arquivos.
+rfd = "0.18"
+# Atalho que esconde os overlays.
+global-hotkey = "0.11"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+
+# Ícone perto do relógio. No Linux, pelo StatusNotifierItem (Waybar, KDE), sem GTK.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
+# Overlays no Wayland (layer-shell).
+smithay-client-toolkit = { version = "0.21", default-features = false }
+wayland-client = "0.31"
+# Só para não deixar erros do X11 de outras bibliotecas derrubarem a janela.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
+# Pergunta ao D-Bus se a barra do sistema mostra ícones.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = "0.29"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-dpapi = "0.2"
 
 [lints]
 workspace = true

@@ -116,38 +116,43 @@ fn opcao(elemento: &gst::Element, nome: &str, valor: &str) -> bool {
     }
 }
 
+/// Muda a taxa de bits, também com o encoder em uso.
+fn definir_bitrate(elemento: &gst::Element, candidato: &Candidato, bitrate: u32) {
+    let kbps = (bitrate / 1000).to_string();
+    match candidato.elemento {
+        "svtav1enc" => opcao(elemento, "target-bitrate", &kbps),
+        "openh264enc" => opcao(elemento, "bitrate", &bitrate.to_string()),
+        _ => opcao(elemento, "bitrate", &kbps),
+    };
+}
+
 /// Taxa constante, sem quadros B, um quadro-chave a cada 2 s e o modo mais rápido de cada encoder.
 fn configurar(elemento: &gst::Element, candidato: &Candidato, bitrate: u32, fps: u32) {
-    let kbps = (bitrate / 1000).to_string();
+    definir_bitrate(elemento, candidato, bitrate);
     let gop = (fps * 2).to_string();
     match candidato.elemento {
         "x264enc" => {
             opcao(elemento, "tune", "zerolatency");
             opcao(elemento, "speed-preset", "superfast");
-            opcao(elemento, "bitrate", &kbps);
             opcao(elemento, "key-int-max", &gop);
             opcao(elemento, "threads", "0");
         }
         "x265enc" => {
             opcao(elemento, "tune", "zerolatency");
             opcao(elemento, "speed-preset", "ultrafast");
-            opcao(elemento, "bitrate", &kbps);
             opcao(elemento, "key-int-max", &gop);
         }
         "svtav1enc" => {
             opcao(elemento, "preset", "12");
-            opcao(elemento, "target-bitrate", &kbps);
             opcao(elemento, "intra-period-length", &gop);
         }
         "openh264enc" => {
-            opcao(elemento, "bitrate", &bitrate.to_string());
             opcao(elemento, "gop-size", &gop);
             opcao(elemento, "complexity", "low");
             opcao(elemento, "rate-control", "bitrate");
             opcao(elemento, "usage-type", "screen");
         }
         _ => {
-            opcao(elemento, "bitrate", &kbps);
             if !opcao(elemento, "rate-control", "cbr") {
                 opcao(elemento, "rc-mode", "cbr");
             }
@@ -298,6 +303,11 @@ impl ConsumidorGpu for Codificador {
 struct Motor {
     pipeline: gst::Pipeline,
     entrada: gst_app::AppSrc,
+    encoder: gst::Element,
+    candidato: &'static Candidato,
+    /// Taxa ideal para o tamanho e taxa em uso.
+    ideal: u32,
+    bitrate: u32,
     painel: Painel,
     /// Formato de entrada atual (a captura pode mudar de tamanho).
     caps: gst::Caps,
@@ -312,14 +322,15 @@ impl Motor {
     fn abrir(
         quadro: &QuadroGpu<'_>,
         config: Config,
-        candidato: &Candidato,
+        candidato: &'static Candidato,
         destino: Arc<Mutex<Destino>>,
         painel: Painel,
     ) -> Resultado<Motor> {
         let fps = config.quadros_por_segundo.max(1);
         let (largura, altura) =
             tamanho_de_envio(quadro.largura, quadro.altura, config.resolucao.caixa());
-        let bitrate = bitrate_para(largura, altura, fps);
+        let ideal = bitrate_para(largura, altura, fps);
+        let bitrate = painel.bitrate(ideal);
         let caps = caps_de_entrada(quadro.info, fps)?;
 
         let pipeline = gst::Pipeline::new();
@@ -391,7 +402,7 @@ impl Motor {
             .map_err(|_| format!("o {} não aceitou {largura} × {altura}", candidato.nome))?;
 
         let inicio = quadro.tempo_100ns;
-        let codec = config.codec;
+        let versao = config.versao();
         let painel_saida = painel.clone();
         saida.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
@@ -405,7 +416,7 @@ impl Motor {
                     };
                     let pts = buffer.pts().map_or(0, |t| t.nseconds() / 100) as i64;
                     let pacote = Pacote {
-                        codec,
+                        versao,
                         dados: mapa.as_slice().to_vec(),
                         tempo_100ns: inicio + pts,
                         chave: !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT),
@@ -438,6 +449,10 @@ impl Motor {
         Ok(Motor {
             pipeline,
             entrada,
+            encoder,
+            candidato,
+            ideal,
+            bitrate,
             painel,
             limite_da_fila: u64::from(quadro.info.size() as u32) * 2,
             caps,
@@ -447,6 +462,11 @@ impl Motor {
     }
 
     fn enviar(&mut self, quadro: &QuadroGpu<'_>) {
+        if let Some(nova) = self.painel.bitrate_novo(self.bitrate, self.ideal) {
+            self.bitrate = nova;
+            definir_bitrate(&self.encoder, self.candidato, nova);
+            self.painel.alterar(|e| e.bitrate_alvo = nova);
+        }
         if self.painel.quadro_chave_pedido() {
             let evento = gst_video::DownstreamForceKeyUnitEvent::builder()
                 .all_headers(true)

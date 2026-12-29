@@ -53,14 +53,80 @@ pub enum FonteId {
     Janela(isize),
 }
 
-/// Algo que pode ser capturado, já com os textos para mostrar na lista.
+/// Algo que pode ser capturado.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fonte {
     pub id: FonteId,
-    /// Ex.: "Monitor 1" ou o título da janela.
-    pub nome: String,
-    /// Ex.: "1920 × 1080 · principal" ou o nome do aplicativo ("chrome.exe").
-    pub detalhe: String,
+    /// Título da janela, ou o nome do monitor no sistema (pode ser vazio).
+    pub titulo: String,
+    /// Nome do aplicativo dono da janela, já para mostrar ("Brave"). Vazio nos monitores.
+    pub aplicativo: String,
+    /// A janela está minimizada (não há imagem até ela abrir).
+    pub minimizada: bool,
+    /// Tamanho do monitor em pixels.
+    pub tamanho: Option<(u32, u32)>,
+    /// O monitor principal.
+    pub principal: bool,
+}
+
+impl Fonte {
+    #[allow(dead_code)]
+    fn monitor(id: isize, titulo: String, tamanho: Option<(u32, u32)>, principal: bool) -> Self {
+        Self {
+            id: FonteId::Monitor(id),
+            titulo,
+            aplicativo: String::new(),
+            minimizada: false,
+            tamanho,
+            principal,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn janela(id: isize, titulo: String, aplicativo: String, minimizada: bool) -> Self {
+        Self {
+            id: FonteId::Janela(id),
+            // Sem nome de programa, o título é melhor que nada.
+            aplicativo: if aplicativo.is_empty() {
+                titulo.clone()
+            } else {
+                aplicativo
+            },
+            titulo,
+            minimizada,
+            tamanho: None,
+            principal: false,
+        }
+    }
+
+    /// Quem escolhe a tela ou a janela é o próprio sistema, depois de começar (Wayland).
+    pub fn e_escolha_do_sistema(&self) -> bool {
+        self.id == ESCOLHA_DO_SISTEMA
+    }
+}
+
+/// A fonte única do Wayland: o sistema pergunta o que compartilhar.
+pub const ESCOLHA_DO_SISTEMA: FonteId = FonteId::Monitor(-1);
+
+/// Ícone de um aplicativo: RGBA, 8 bits por canal, sem pré-multiplicar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Icone {
+    pub largura: u32,
+    pub altura: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Ícone do aplicativo dono de uma janela. Consulta o sistema: chamar fora da thread da
+/// interface e guardar o resultado.
+pub fn icone(fonte: FonteId) -> Option<Icone> {
+    match fonte {
+        FonteId::Janela(id) => sistema::icone(id).filter(|i| {
+            i.largura > 0
+                && i.altura > 0
+                && i.rgba.len() == i.largura as usize * i.altura as usize * 4
+        }),
+        FonteId::Monitor(_) => None,
+    }
 }
 
 /// Um quadro pronto para mostrar: RGBA, 8 bits por canal, linha após linha, sem folga.
@@ -150,7 +216,8 @@ pub fn suportado() -> bool {
     sistema::suportado()
 }
 
-/// Monitores primeiro, depois as janelas visíveis (as do próprio app ficam de fora).
+/// Monitores primeiro, depois as janelas, também as minimizadas (as do próprio app ficam de
+/// fora). Pode demorar um pouco: chamar fora da thread da interface.
 pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
     sistema::listar_fontes()
 }
@@ -171,6 +238,15 @@ pub enum JanelaNaCaptura {
 /// janela principal). Em sistemas sem suporte não faz nada e responde [`JanelaNaCaptura::Visivel`].
 pub fn esconder_da_captura(janela: isize, esconder: bool) -> Result<JanelaNaCaptura, ErroCaptura> {
     sistema::esconder_da_captura(janela, esconder)
+}
+
+/// Esconde da captura as janelas deste programa com este título (os overlays, que não têm um
+/// identificador à mão). Só faz algo no Windows: no macOS a captura já deixa o Stream de fora.
+pub fn esconder_janelas_com_titulo(titulo: &str) {
+    #[cfg(windows)]
+    sistema::esconder_janelas_com_titulo(titulo);
+    #[cfg(not(windows))]
+    let _ = titulo;
 }
 
 /// O que aconteceu com a borda amarela que o Windows desenha em volta do que é capturado.

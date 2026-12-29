@@ -65,8 +65,8 @@ use ::windows::core::{GUID, HSTRING, Interface, PWSTR};
 use stream_capture::{ConsumidorGpu, QuadroGpu};
 
 use crate::{
-    CodecDeVideo, Config, Destino, ErroGravacao, Pacote, Painel, bitrate_para, cabecalho_h264,
-    tamanho_de_envio,
+    CodecDeVideo, Config, Destino, ErroGravacao, Pacote, Painel, Versao, bitrate_para,
+    cabecalho_h264, tamanho_de_envio,
 };
 
 /// Subtipo do Media Foundation de cada codec.
@@ -231,7 +231,8 @@ impl Motor {
         let fps = config.quadros_por_segundo.max(1);
         let (largura, altura) =
             tamanho_de_envio(quadro.largura, quadro.altura, config.resolucao.caixa());
-        let bitrate = bitrate_para(largura, altura, fps);
+        let ideal = bitrate_para(largura, altura, fps);
+        let bitrate = painel.bitrate(ideal);
 
         let texturas = criar_texturas_nv12(&device, largura, altura)?;
 
@@ -273,11 +274,12 @@ impl Motor {
                 let encoder = encoder;
                 if let Err(e) = laco_do_encoder(
                     &encoder.0,
-                    config.codec,
+                    config.versao(),
                     recebe,
                     destino,
                     &painel_thread,
                     duracao,
+                    (bitrate, ideal),
                 ) {
                     painel_thread.alterar(|est| est.erro = Some(e));
                 }
@@ -810,11 +812,12 @@ impl EncoderThread {
 /// Atende os eventos do encoder até a fila de quadros fechar.
 fn laco_do_encoder(
     transform: &IMFTransform,
-    codec: CodecDeVideo,
+    versao: Versao,
     fila: Receiver<Entrada>,
     mut destino: Destino,
     painel: &Painel,
     duracao: i64,
+    (mut bitrate, ideal): (u32, u32),
 ) -> Resultado<()> {
     let eventos: IMFMediaEventGenerator = transform.cast().map_err(texto)?;
     let api: Option<ICodecAPI> = transform.cast().ok();
@@ -828,6 +831,18 @@ fn laco_do_encoder(
                 return Ok(()); // captura parou
             };
             let amostra = amostra_da_textura(&entrada, duracao)?;
+            if let Some(nova) = painel.bitrate_novo(bitrate, ideal)
+                && let Some(api) = &api
+            {
+                bitrate = nova;
+                // SAFETY: valor local; os encoders de hardware aceitam mudar a taxa em uso (os
+                // que não aceitam só devolvem erro, e a taxa fica como estava).
+                if unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variante_u32(nova)) }
+                    .is_ok()
+                {
+                    painel.alterar(|e| e.bitrate_alvo = nova);
+                }
+            }
             if painel.quadro_chave_pedido()
                 && let Some(api) = &api
             {
@@ -839,7 +854,7 @@ fn laco_do_encoder(
             unsafe { transform.ProcessInput(0, &amostra, 0) }
                 .map_err(|e| format!("o encoder recusou um quadro: {}", texto(e)))?;
         } else if tipo == METransformHaveOutput.0 as u32
-            && let Some(pacote) = pegar_saida(transform, codec)?
+            && let Some(pacote) = pegar_saida(transform, versao)?
         {
             painel.alterar(|e| {
                 e.quadros += 1;
@@ -872,7 +887,7 @@ fn amostra_da_textura(entrada: &Entrada, duracao: i64) -> Resultado<IMFSample> {
 }
 
 /// Retira um pacote do encoder. `None` quando o encoder só trocou o formato de saída.
-fn pegar_saida(transform: &IMFTransform, codec: CodecDeVideo) -> Resultado<Option<Pacote>> {
+fn pegar_saida(transform: &IMFTransform, versao: Versao) -> Resultado<Option<Pacote>> {
     // SAFETY: segue o contrato do ProcessOutput: um buffer de saída, com amostra nossa só se o
     // encoder não fornecer a dele; os campos ManuallyDrop são recuperados logo depois.
     unsafe {
@@ -927,7 +942,7 @@ fn pegar_saida(transform: &IMFTransform, codec: CodecDeVideo) -> Resultado<Optio
             != 0;
         let tempo_100ns = amostra.GetSampleTime().unwrap_or(0);
         Ok(Some(Pacote {
-            codec,
+            versao,
             dados,
             tempo_100ns,
             chave,

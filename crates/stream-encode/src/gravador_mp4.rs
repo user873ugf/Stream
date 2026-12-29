@@ -159,7 +159,6 @@ impl GravadorSistema {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::CodecDeVideo;
 
     #[test]
     fn grava_um_mp4_que_pode_ser_lido_de_volta() {
@@ -179,7 +178,10 @@ mod testes {
         chave.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
         let delta = vec![0, 0, 0, 1, 0x41, 0x9A, 0x02];
         let pacote = |dados: Vec<u8>, tempo: i64, chave: bool| Pacote {
-            codec: CodecDeVideo::H264,
+            versao: crate::Versao {
+                codec: crate::CodecDeVideo::H264,
+                resolucao: crate::Resolucao::P720,
+            },
             dados,
             tempo_100ns: tempo,
             chave,

@@ -18,6 +18,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Por que o pedido não foi aceito.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recusa {
+    /// Quem transmite clicou em Recusar.
+    Recusado,
+    /// Já há gente demais.
+    Cheia,
+    /// Deu erro no PC de quem transmite.
+    Erro,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo", rename_all = "snake_case")]
 pub enum Mensagem {
@@ -42,11 +54,15 @@ pub enum Mensagem {
         efemera_do_pedido: String,
         /// Oferta SDP cifrada com a chave do par (base64).
         oferta: String,
+        /// O que quem transmite descobriu da própria rede ([`crate::Diagnostico`] em JSON),
+        /// cifrado com a chave do par. Opcional: só ajuda a explicar uma falha.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostico: Option<String>,
     },
     Recusado {
         de: String,
         para: String,
-        motivo: String,
+        motivo: Recusa,
     },
     Resposta {
         de: String,
@@ -55,6 +71,9 @@ pub enum Mensagem {
         efemera_do_aceito: String,
         /// Resposta SDP cifrada com a chave do par (base64).
         resposta: String,
+        /// Como em `Aceito`, do lado de quem assiste.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostico: Option<String>,
     },
     Saiu {
         de: String,
@@ -99,22 +118,6 @@ impl Mensagem {
     }
 }
 
-/// Nome mostrado aos outros: sem quebras de linha, até 40 caracteres.
-pub fn limpar_nome(nome: &str) -> String {
-    let limpo: String = nome
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(40)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if limpo.is_empty() {
-        "Sem nome".into()
-    } else {
-        limpo
-    }
-}
-
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -130,12 +133,5 @@ mod testes {
         assert!(json.contains("\"tipo\":\"na_fila\""));
         assert_eq!(Mensagem::ler(&json), Some(m));
         assert_eq!(Mensagem::ler("{\"tipo\":\"outra\"}"), None);
-    }
-
-    #[test]
-    fn nome_limpo() {
-        assert_eq!(limpar_nome("  Ana\n\u{7}  "), "Ana");
-        assert_eq!(limpar_nome(""), "Sem nome");
-        assert_eq!(limpar_nome(&"x".repeat(100)).len(), 40);
     }
 }

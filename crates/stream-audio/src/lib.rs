@@ -7,6 +7,9 @@
 //! - Quem assiste: [`Reprodutor`] decodifica e toca o som na caixa de som padrão, esperando o
 //!   necessário para sair junto com a imagem (veja `sincronia.rs`).
 //!
+//! - Os dois lados: [`Avisador`] toca os sons curtos do app (alguém entrou, saiu...), que nunca
+//!   fazem parte da transmissão.
+//!
 //! Nada é gravado. No Windows a captura usa o WASAPI: o som de um aplicativo usa o "loopback
 //! de processo" (Windows 10 versão 2004 ou mais novo); o PC inteiro usa o mesmo recurso
 //! excluindo o próprio Stream ou, em versões antigas, o loopback da saída de som padrão. No
@@ -24,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
 
+pub mod avisos;
 mod empacotador;
 mod ganho;
 mod sincronia;
@@ -53,6 +57,7 @@ mod outros;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use outros as sistema;
 
+pub use avisos::{Amostras, Avisador, ErroDoSom, MAXIMO_BYTES, Pronto, ler_arquivo};
 use empacotador::Empacotador;
 pub use ganho::{GANHO_MAXIMO, LIMIAR, Limitador};
 use sincronia::{Fila, Sincronia, amostra_de};
@@ -84,7 +89,7 @@ pub enum FonteDeSom {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppComSom {
     pub pid: u32,
-    /// Nome do executável ("jogo.exe").
+    /// Nome do aplicativo, já para mostrar ("Brave").
     pub nome: String,
     /// Tocando agora (os outros abriram som há pouco e estão quietos).
     pub tocando: bool,
@@ -160,8 +165,10 @@ pub fn processo_da_janela(janela: isize) -> Option<(u32, String)> {
 /// Situação da captura de som, para a tela.
 #[derive(Debug, Clone, Default)]
 pub struct EstadoCaptura {
-    /// O que está sendo capturado ("só jogo.exe", "PC inteiro, menos o Stream").
+    /// Aplicativo que está sendo capturado (vazio = PC inteiro).
     pub descricao: String,
+    /// O som do próprio Stream também entra (sistemas antigos): não tocar avisos agora.
+    pub inclui_o_stream: bool,
     /// Por que a captura parou ou não começou.
     pub erro: Option<String>,
     /// Volume do som capturado agora (0 a 1), para mostrar que está chegando.
@@ -310,6 +317,8 @@ pub(crate) struct Comum {
     estado: Mutex<EstadoReproducao>,
     ultimo_som: Mutex<Option<Instant>>,
     nivel: Mutex<Nivel>,
+    /// Quando existe, esta saída toca avisos em vez da transmissão.
+    avisos: Option<avisos::Fila>,
 }
 
 impl Comum {
@@ -325,6 +334,7 @@ impl Comum {
             estado: Mutex::new(EstadoReproducao::default()),
             ultimo_som: Mutex::new(None),
             nivel: Mutex::new(Nivel::default()),
+            avisos: None,
         }
     }
 
@@ -344,6 +354,12 @@ impl Comum {
     /// Preenche `saida` (intercalada, estéreo, 48 kHz) com o som que deve ser ouvido a partir
     /// de `audivel_em` (quando a primeira amostra vai sair da caixa de som).
     pub fn preencher(&self, saida: &mut [f32], audivel_em: Instant) {
+        if let Some(avisos) = &self.avisos {
+            if !avisos.preencher(saida) {
+                self.parar.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let alvo = travar(&self.sincronia)
             .tempo_do_som(audivel_em)
             .map(amostra_de);

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::convite::hex;
 use super::cripto::aleatorio;
 use super::{Abertura, nova_conexao};
-use crate::ErroRede;
+use crate::{Causa, ErroRede};
 
 /// Tipo dos eventos do Stream (faixa efêmera da NIP-01).
 const TIPO: u32 = 25763;
@@ -65,8 +65,9 @@ pub fn abrir(
         .filter(|r| !r.is_empty())
         .collect();
     if relays.is_empty() {
-        return Err(ErroRede(
-            "nenhum relay Nostr configurado (veja as Configurações)".into(),
+        return Err(ErroRede::nova(
+            Causa::SemEncontro,
+            "nenhum relay Nostr configurado (veja as Configurações)",
         ));
     }
     let chave = loop {

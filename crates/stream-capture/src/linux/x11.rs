@@ -7,7 +7,7 @@ use x11rb::protocol::randr::{ConnectionExt as _, MonitorInfo};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, MapState, Window};
 use x11rb::rust_connection::RustConnection;
 
-use crate::{AreaDaTela, ErroCaptura, Fonte, FonteId, Opcoes};
+use crate::{AreaDaTela, ErroCaptura, Fonte, FonteId, Icone, Opcoes};
 
 fn erro(e: impl std::fmt::Display) -> ErroCaptura {
     ErroCaptura::Sistema(format!("X11: {e}"))
@@ -78,6 +78,12 @@ impl X {
             .unwrap_or_default()
     }
 
+    fn existe(&self, janela: Window) -> bool {
+        self.conexao
+            .get_window_attributes(janela)
+            .is_ok_and(|c| c.reply().is_ok())
+    }
+
     fn titulo(&self, janela: Window) -> String {
         let utf8 = self.atomo("UTF8_STRING").unwrap_or(0);
         let titulo = self
@@ -106,42 +112,127 @@ pub fn listar() -> Result<Vec<Fonte>, ErroCaptura> {
     let x = X::abrir()?;
     let mut fontes = Vec::new();
     for (i, m) in x.monitores()?.iter().enumerate() {
-        let nome = x.nome_do_atomo(m.name);
-        let mut detalhe = format!("{} × {}", m.width, m.height);
-        if m.primary {
-            detalhe.push_str(" · principal");
-        }
-        if !nome.is_empty() {
-            detalhe.push_str(&format!(" · {nome}"));
-        }
-        fontes.push(Fonte {
-            id: FonteId::Monitor(i as isize),
-            nome: format!("Monitor {}", i + 1),
-            detalhe,
-        });
+        fontes.push(Fonte::monitor(
+            i as isize,
+            x.nome_do_atomo(m.name),
+            Some((m.width.into(), m.height.into())),
+            m.primary,
+        ));
     }
     let meu_pid = std::process::id();
+    let escondida = x.atomo("_NET_WM_STATE_HIDDEN");
+    let fora_da_lista = x.atomo("_NET_WM_STATE_SKIP_TASKBAR");
     for janela in x.propriedade_32(x.raiz, "_NET_CLIENT_LIST") {
+        if x.propriedade_32(janela, "_NET_WM_PID").first() == Some(&meu_pid) {
+            continue;
+        }
+        let titulo = x.titulo(janela);
+        let estado = x.propriedade_32(janela, "_NET_WM_STATE");
+        let tem = |atomo: Option<u32>| atomo.is_some_and(|a| estado.contains(&a));
+        if titulo.is_empty() || tem(fora_da_lista) {
+            continue;
+        }
         let visivel = x
             .conexao
             .get_window_attributes(janela)
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some_and(|a| a.map_state == MapState::VIEWABLE);
-        if !visivel || x.propriedade_32(janela, "_NET_WM_PID").first() == Some(&meu_pid) {
-            continue;
-        }
-        let titulo = x.titulo(janela);
-        if titulo.is_empty() {
-            continue;
-        }
-        fontes.push(Fonte {
-            id: FonteId::Janela(janela as isize),
-            nome: titulo,
-            detalhe: x.programa(janela),
-        });
+        // Em outra área de trabalho muitos gerenciadores também desligam a janela: do mesmo
+        // jeito, não há imagem até ela abrir.
+        fontes.push(Fonte::janela(
+            janela as isize,
+            titulo,
+            super::programas::nome(&x.programa(janela)),
+            !visivel || tem(escondida),
+        ));
     }
     Ok(fontes)
+}
+
+/// Ícone da janela (`_NET_WM_ICON`: largura, altura e pixels ARGB, em vários tamanhos).
+pub fn icone(janela: isize) -> Option<Icone> {
+    let x = X::abrir().ok()?;
+    let atomo = x.atomo("_NET_WM_ICON")?;
+    let resposta = x
+        .conexao
+        .get_property(
+            false,
+            janela as Window,
+            atomo,
+            AtomEnum::CARDINAL,
+            0,
+            1 << 20,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    let valores: Vec<u32> = resposta.value32()?.collect();
+    escolher_icone(&valores)
+}
+
+/// O menor ícone com pelo menos 48 pixels, ou o maior que houver.
+fn escolher_icone(valores: &[u32]) -> Option<Icone> {
+    let mut melhor: Option<(u32, u32, &[u32])> = None;
+    let mut resto = valores;
+    while let [largura, altura, pixels @ ..] = resto {
+        let quantos = (*largura as usize).checked_mul(*altura as usize)?;
+        if quantos == 0 || *largura > 1024 || *altura > 1024 || pixels.len() < quantos {
+            break;
+        }
+        let melhora = melhor.is_none_or(|(l, _, _)| {
+            if l < 48 {
+                *largura > l
+            } else {
+                *largura >= 48 && *largura < l
+            }
+        });
+        if melhora {
+            melhor = Some((*largura, *altura, &pixels[..quantos]));
+        }
+        resto = &pixels[quantos..];
+    }
+    let (largura, altura, pixels) = melhor?;
+    let rgba = pixels
+        .iter()
+        .flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        })
+        .collect();
+    Some(Icone {
+        largura,
+        altura,
+        rgba,
+    })
+}
+
+/// Confere se a janela capturada ainda existe: quando ela fecha, o `ximagesrc` não avisa e só
+/// repete a última imagem.
+pub struct Vigia {
+    x: X,
+    janela: Window,
+    ultima: std::time::Instant,
+    fechou: bool,
+}
+
+impl Vigia {
+    pub fn nova(janela: isize) -> Option<Self> {
+        Some(Self {
+            x: X::abrir().ok()?,
+            janela: janela as Window,
+            ultima: std::time::Instant::now(),
+            fechou: false,
+        })
+    }
+
+    pub fn fechou(&mut self) -> bool {
+        if !self.fechou && self.ultima.elapsed() >= std::time::Duration::from_millis(300) {
+            self.ultima = std::time::Instant::now();
+            self.fechou = !self.x.existe(self.janela);
+        }
+        self.fechou
+    }
 }
 
 /// O `ximagesrc` que captura a fonte.
@@ -167,13 +258,7 @@ pub fn fonte(fonte: FonteId, opcoes: Opcoes) -> Result<gst::Element, ErroCaptura
         }
         FonteId::Janela(id) => {
             let x = X::abrir()?;
-            let existe = x
-                .conexao
-                .get_window_attributes(id as Window)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some();
-            if !existe {
+            if !x.existe(id as Window) {
                 return Err(ErroCaptura::FonteIndisponivel);
             }
             elemento.set_property_from_str("xid", &id.to_string());
@@ -202,4 +287,28 @@ pub fn area_do_monitor(px: i32, py: i32) -> Option<AreaDaTela> {
         i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy)
     };
     areas.into_iter().min_by_key(distancia)
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn escolhe_o_icone_do_tamanho_certo() {
+        let mut dados = Vec::new();
+        for lado in [16u32, 64, 256] {
+            dados.extend([lado, lado]);
+            dados.extend(std::iter::repeat_n(
+                0x80FF_0000 | lado,
+                (lado * lado) as usize,
+            ));
+        }
+        let icone = escolher_icone(&dados).unwrap();
+        assert_eq!((icone.largura, icone.altura), (64, 64));
+        assert_eq!(&icone.rgba[..4], &[0xFF, 0, 64, 0x80]);
+        // Dados cortados ou absurdos não derrubam nada.
+        assert!(escolher_icone(&dados[..100]).is_none());
+        assert!(escolher_icone(&[u32::MAX, u32::MAX, 1]).is_none());
+        assert!(escolher_icone(&[]).is_none());
+    }
 }

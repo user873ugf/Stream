@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use stream_capture::{Captura, FonteId, Opcoes};
 use stream_decode::Decodificador;
-use stream_encode::{CodecDeVideo, Config, Grupo, Resolucao};
+use stream_encode::{CodecDeVideo, Grupo, Resolucao};
 use stream_net::{ConfigConexao, Encontro, Identidade, Quadro, Recepcao, Transmissao};
 
 fn main() {
@@ -28,7 +28,7 @@ fn main() {
         .iter()
         .find(|f| matches!(f.id, FonteId::Monitor(_)))
         .expect("um monitor");
-    println!("fonte: {}", monitor.nome);
+    println!("fonte: {}", monitor.aplicativo);
 
     let codifica = stream_encode::codecs_suportados();
     let decodifica = stream_decode::codecs_suportados();
@@ -53,35 +53,30 @@ fn main() {
         identidade: Identidade::nova(),
         nome: nome.into(),
         usar_stun: false,
+        abrir_porta: false,
         codecs: vec![codec],
     };
     let transmissao = Transmissao::iniciar(config("Quem transmite")).expect("abrir transmissão");
     let emissor = transmissao.emissor();
     let destino: stream_encode::DestinoCompartilhado = Arc::new(move |p| {
         emissor.enviar(&Quadro {
-            codec: p.codec,
+            versao: p.versao,
             dados: p.dados.as_slice().into(),
             tempo_100ns: p.tempo_100ns,
             chave: p.chave,
         });
     });
-    // Resolução de envio: `$env:STREAM_ENVIO = "4k"` (ou 720p, 1080p, 1440p, original).
+    // Resolução de envio: `$env:STREAM_ENVIO = "4k"` (ou 720p, 1080p, 1440p).
     let resolucao = match std::env::var("STREAM_ENVIO").unwrap_or_default().as_str() {
         "720p" => Resolucao::P720,
         "1440p" => Resolucao::P1440,
         "4k" | "2160p" => Resolucao::P2160,
-        "original" => Resolucao::Original,
         _ => Resolucao::P1080,
     };
     println!("envio: {}", resolucao.nome());
-    let config_encoder = Config {
-        resolucao,
-        ..Config::default()
-    };
+    transmissao.definir_video(resolucao, 60);
     let grupo = Grupo::default();
-    grupo.definir_codecs(&[codec]);
-    let codificador = stream_encode::codificadores(config_encoder, grupo.clone(), destino);
-    let painel = grupo.paineis()[0].1.clone();
+    let codificador = stream_encode::codificadores(grupo.clone(), destino);
     let _captura = Captura::iniciar(
         monitor.id,
         Opcoes::default(),
@@ -118,8 +113,10 @@ fn main() {
     let mut ultimo = None;
     while inicio.elapsed() < Duration::from_secs(segundos) {
         std::thread::sleep(Duration::from_millis(20));
+        // As versões do vídeo seguem quem está assistindo.
+        grupo.definir_versoes(&transmissao.versoes());
         if transmissao.quadro_chave_pedido() {
-            painel.pedir_quadro_chave();
+            grupo.pedir_quadro_chave();
         }
         if decodificador.precisa_quadro_chave() {
             recepcao.pedir_quadro_chave();
@@ -129,7 +126,11 @@ fn main() {
         }
     }
 
-    let enc = painel.estado();
+    let enc = grupo
+        .paineis()
+        .first()
+        .map(|(_, p)| p.estado())
+        .expect("um codificador");
     let rec = recepcao.estado();
     let dec = decodificador.estado();
     println!(

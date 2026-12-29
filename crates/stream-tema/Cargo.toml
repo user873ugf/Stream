@@ -1,0 +1,13 @@
+[package]
+name = "stream-tema"
+description = "Temas do Stream: leitor das linguagens de estilo e de botões. Só dados, sem disco nem rede."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
