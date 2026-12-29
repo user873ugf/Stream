@@ -8,6 +8,7 @@
 //!
 //! Todo `unsafe` aqui é chamada de API do Windows; cada bloco diz por que é seguro.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,7 +24,7 @@ use ::windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use ::windows::Graphics::DirectX::DirectXPixelFormat;
 use ::windows::Graphics::SizeInt32;
 use ::windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT};
+use ::windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT, WPARAM};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
@@ -34,8 +35,12 @@ use ::windows::Win32::Graphics::Direct3D11::{
 use ::windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use ::windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice};
 use ::windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint,
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, HDC, HMONITOR,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
+};
+use ::windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use ::windows::Win32::System::Com::CoIncrementMTAUsage;
 use ::windows::Win32::System::Threading::{
@@ -47,16 +52,20 @@ use ::windows::Win32::System::WinRT::Direct3D11::{
 };
 use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+use ::windows::Win32::UI::Shell::ExtractIconExW;
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
-    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WS_EX_TOOLWINDOW,
+    DestroyIcon, EnumWindows, GCLP_HICON, GWL_EXSTYLE, GetClassLongPtrW, GetClassNameW,
+    GetIconInfo, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    HICON, ICON_BIG, ICONINFO, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    WDA_MONITOR, WDA_NONE, WM_GETICON, WS_EX_TOOLWINDOW,
 };
-use ::windows::core::{BOOL, Interface, PWSTR};
+use ::windows::core::{BOOL, HSTRING, Interface, PWSTR};
+use stream_core::nome_amigavel;
 
 use crate::{
-    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
-    Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Icone,
+    JanelaNaCaptura, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
 };
 
 /// Quadro na GPU entregue ao [`ConsumidorGpu`]. A textura (BGRA) pertence ao Windows e só vale
@@ -208,19 +217,13 @@ fn listar_monitores() -> Vec<Fonte> {
                 )
             }
             .as_bool();
-            let mut detalhe = String::new();
-            if ok {
-                let r = info.monitorInfo.rcMonitor;
-                detalhe = format!("{} × {}", r.right - r.left, r.bottom - r.top);
-                if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
-                    detalhe.push_str(" · principal");
-                }
-            }
-            Fonte {
-                id: FonteId::Monitor(monitor.0 as isize),
-                nome: format!("Monitor {}", i + 1),
-                detalhe,
-            }
+            let r = info.monitorInfo.rcMonitor;
+            Fonte::monitor(
+                monitor.0 as isize,
+                format!("Monitor {}", i + 1),
+                ok.then_some(((r.right - r.left) as u32, (r.bottom - r.top) as u32)),
+                ok && info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            )
         })
         .collect()
 }
@@ -298,24 +301,24 @@ fn descrever_janela(janela: HWND, meu_processo: u32) -> Option<Fonte> {
             return None;
         }
 
-        let mut detalhe = nome_do_programa(processo).unwrap_or_default();
-        if IsIconic(janela).as_bool() {
-            if !detalhe.is_empty() {
-                detalhe.push_str(" · ");
-            }
-            detalhe.push_str("minimizada");
-        }
-
-        Some(Fonte {
-            id: FonteId::Janela(janela.0 as isize),
-            nome: titulo,
-            detalhe,
-        })
+        let caminho = caminho_do_programa(processo).unwrap_or_default();
+        // Os apps da loja aparecem com o nome deste programa do Windows: o título diz mais.
+        let aplicativo = if caminho.to_lowercase().ends_with("applicationframehost.exe") {
+            titulo.clone()
+        } else {
+            nome_do_programa(&caminho)
+        };
+        Some(Fonte::janela(
+            janela.0 as isize,
+            titulo,
+            aplicativo,
+            IsIconic(janela).as_bool(),
+        ))
     }
 }
 
-/// Nome do executável de um processo, ex.: "chrome.exe".
-fn nome_do_programa(processo: u32) -> Option<String> {
+/// Caminho completo do executável de um processo.
+fn caminho_do_programa(processo: u32) -> Option<String> {
     // SAFETY: abre o processo só para consulta e fecha o handle logo depois.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processo).ok()?;
@@ -329,14 +332,175 @@ fn nome_do_programa(processo: u32) -> Option<String> {
         )
         .is_ok();
         let _ = CloseHandle(handle);
-        if !ok {
+        ok.then(|| String::from_utf16_lossy(&buffer[..tamanho as usize]))
+    }
+}
+
+/// Nome que o próprio programa dá a si mesmo ("Google Chrome"), ou o do arquivo sem ".exe".
+/// Guarda os já lidos: a lista é refeita a cada poucos segundos.
+fn nome_do_programa(caminho: &str) -> String {
+    static NOMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+    let mut nomes = travar(&NOMES);
+    nomes
+        .get_or_insert_default()
+        .entry(caminho.to_string())
+        .or_insert_with(|| {
+            let nome = descricao_do_arquivo(caminho).unwrap_or_default();
+            nome_amigavel(if nome.trim().is_empty() {
+                caminho
+            } else {
+                &nome
+            })
+        })
+        .clone()
+}
+
+/// O campo "Descrição do arquivo" de um executável, no primeiro idioma que ele tiver.
+fn descricao_do_arquivo(caminho: &str) -> Option<String> {
+    let caminho = HSTRING::from(caminho);
+    // SAFETY: os tamanhos vêm do próprio Windows; os ponteiros devolvidos por VerQueryValueW
+    // apontam para dentro de `dados`, que vive até o fim, e o tamanho deles é conferido.
+    unsafe {
+        let tamanho = GetFileVersionInfoSizeW(&caminho, None);
+        if tamanho == 0 {
             return None;
         }
-        let caminho = String::from_utf16_lossy(&buffer[..tamanho as usize]);
-        caminho
-            .rsplit(['\\', '/'])
-            .next()
-            .map(|nome| nome.to_string())
+        let mut dados = vec![0u8; tamanho as usize];
+        GetFileVersionInfoW(&caminho, None, tamanho, dados.as_mut_ptr().cast()).ok()?;
+        let consultar = |bloco: &str| -> Option<(*const u16, usize)> {
+            let mut ponteiro: *mut c_void = std::ptr::null_mut();
+            let mut n = 0u32;
+            VerQueryValueW(
+                dados.as_ptr().cast(),
+                &HSTRING::from(bloco),
+                &mut ponteiro,
+                &mut n,
+            )
+            .as_bool()
+            .then_some((ponteiro as *const u16, n as usize))
+            .filter(|(p, n)| !p.is_null() && *n > 0)
+        };
+        // Pares (idioma, página de código) de 16 bits; aqui o tamanho vem em bytes.
+        let (p, bytes) = consultar("\\VarFileInfo\\Translation")?;
+        if bytes < 4 {
+            return None;
+        }
+        let (idioma, pagina) = (p.read_unaligned(), p.add(1).read_unaligned());
+        // Nos textos, o tamanho vem em letras.
+        let (p, letras) = consultar(&format!(
+            "\\StringFileInfo\\{idioma:04x}{pagina:04x}\\FileDescription"
+        ))?;
+        let texto = String::from_utf16_lossy(std::slice::from_raw_parts(p, letras));
+        Some(texto.trim_end_matches('\0').trim().to_string())
+    }
+}
+
+/// Ícone da janela; se ela não disser qual é, o do executável.
+pub fn icone(janela: isize) -> Option<Icone> {
+    let hwnd = HWND(janela as *mut c_void);
+    // SAFETY: só consultas à janela, com prazo para uma janela travada não segurar esta thread.
+    // Os ícones dados pela janela são dela (não se destroem); o do executável é nosso.
+    unsafe {
+        let mut resposta = 0usize;
+        let _ = SendMessageTimeoutW(
+            hwnd,
+            WM_GETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            100,
+            Some(&mut resposta),
+        );
+        if resposta == 0 {
+            resposta = GetClassLongPtrW(hwnd, GCLP_HICON);
+        }
+        if resposta != 0
+            && let Some(icone) = pixels_do_icone(HICON(resposta as *mut c_void))
+        {
+            return Some(icone);
+        }
+        let mut processo = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut processo));
+        let caminho = HSTRING::from(caminho_do_programa(processo)?);
+        let mut grande = HICON::default();
+        ExtractIconExW(&caminho, 0, Some(&mut grande), None, 1);
+        if grande.is_invalid() {
+            return None;
+        }
+        let icone = pixels_do_icone(grande);
+        let _ = DestroyIcon(grande);
+        icone
+    }
+}
+
+/// Copia a imagem de um ícone para RGBA.
+fn pixels_do_icone(icone: HICON) -> Option<Icone> {
+    // SAFETY: GetIconInfo dá duas imagens que passam a ser nossas e são apagadas no fim; os
+    // tamanhos pedidos ao GetDIBits são os da própria imagem, e o buffer tem esse tamanho.
+    unsafe {
+        let mut info = ICONINFO::default();
+        GetIconInfo(icone, &mut info).ok()?;
+        let copiar = || -> Option<Icone> {
+            let mut bitmap = BITMAP::default();
+            if info.hbmColor.is_invalid()
+                || GetObjectW(
+                    info.hbmColor.into(),
+                    size_of::<BITMAP>() as i32,
+                    Some(&mut bitmap as *mut BITMAP as *mut c_void),
+                ) == 0
+            {
+                return None;
+            }
+            let (l, a) = (bitmap.bmWidth, bitmap.bmHeight);
+            if !(1..=512).contains(&l) || !(1..=512).contains(&a) {
+                return None;
+            }
+            let mut formato = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: l,
+                    // Negativa: a primeira linha é a de cima.
+                    biHeight: -a,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut dados = vec![0u8; l as usize * a as usize * 4];
+            let hdc = GetDC(None);
+            let linhas = GetDIBits(
+                hdc,
+                info.hbmColor,
+                0,
+                a as u32,
+                Some(dados.as_mut_ptr().cast()),
+                &mut formato,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, hdc);
+            if linhas != a {
+                return None;
+            }
+            // Ícones antigos não têm transparência: sem nenhum alfa, tudo é opaco.
+            let sem_alfa = dados.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+            for p in dados.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                if sem_alfa {
+                    p[3] = 255;
+                }
+            }
+            Some(Icone {
+                largura: l as u32,
+                altura: a as u32,
+                rgba: dados,
+            })
+        };
+        let resultado = copiar();
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        resultado
     }
 }
 

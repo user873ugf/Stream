@@ -186,6 +186,43 @@ pub struct VersaoEmUso {
     pub quadros_por_segundo: u32,
 }
 
+/// Nome de um aplicativo para mostrar: sem caminho, ".exe" nem sobras, com maiúscula no começo
+/// (`brave-browser` e `brave.exe` viram "Brave").
+pub fn nome_amigavel(bruto: &str) -> String {
+    let nome = bruto.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+    let termina = |s: &str, fim: &str| {
+        s.len() > fim.len()
+            && s.is_char_boundary(s.len() - fim.len())
+            && s[s.len() - fim.len()..].eq_ignore_ascii_case(fim)
+    };
+    let mut nome = nome.to_string();
+    for fim in [
+        ".exe",
+        ".app",
+        ".bin",
+        "-bin",
+        "-stable",
+        "-browser",
+        " web browser",
+        " browser",
+    ] {
+        if termina(&nome, fim) {
+            nome.truncate(nome.len() - fim.len());
+        }
+    }
+    // Identificadores como "org.gnome.Nautilus": vale a última parte.
+    if !nome.contains(' ') && nome.matches('.').count() >= 2 {
+        nome = nome.rsplit('.').next().unwrap_or("").to_string();
+    }
+    let nome = nome.replace(['_', '-'], " ");
+    let nome = nome.trim();
+    let mut letras = nome.chars();
+    match letras.next() {
+        Some(primeira) => primeira.to_uppercase().chain(letras).collect(),
+        None => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -239,5 +276,22 @@ mod testes {
     #[test]
     fn resumo_tem_arquitetura() {
         assert!(resumo_do_sistema().contains(std::env::consts::ARCH));
+    }
+
+    #[test]
+    fn nomes_de_aplicativo() {
+        for (bruto, limpo) in [
+            ("brave.exe", "Brave"),
+            ("brave-browser", "Brave"),
+            ("Brave Browser", "Brave"),
+            ("C:\\Jogos\\meu_jogo.exe", "Meu jogo"),
+            ("/usr/bin/firefox", "Firefox"),
+            ("org.gnome.Nautilus", "Nautilus"),
+            ("Google Chrome", "Google Chrome"),
+            ("", ""),
+            (".exe", ".exe"),
+        ] {
+            assert_eq!(nome_amigavel(bruto), limpo, "{bruto}");
+        }
     }
 }

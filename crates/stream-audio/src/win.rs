@@ -47,6 +47,8 @@ use ::windows::Win32::System::Variant::VT_BLOB;
 use ::windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use ::windows::core::{HRESULT, IUnknown, Interface, PWSTR, Ref, implement};
 
+use stream_core::nome_amigavel;
+
 use crate::{AppComSom, CANAIS, Comum, Controle, ErroAudio, FonteDeSom, TAXA, travar};
 
 /// Primeira versão com loopback de processo (Windows 10 versão 2004).
@@ -191,7 +193,7 @@ fn nome_do_processo(pid: u32) -> Option<String> {
             return None;
         }
         let caminho = String::from_utf16_lossy(&buffer[..tamanho as usize]);
-        caminho.rsplit(['\\', '/']).next().map(str::to_string)
+        Some(nome_amigavel(&caminho))
     }
 }
 
@@ -375,14 +377,15 @@ fn cliente_da_saida_padrao() -> ::windows::core::Result<IAudioClient> {
 }
 
 /// Abre o cliente de captura certo para a fonte e diz o que ele capta.
-fn abrir_captura(fonte: FonteDeSom) -> Result<(IAudioClient, String), String> {
+/// O `bool` diz se o som do próprio Stream também entra.
+fn abrir_captura(fonte: FonteDeSom) -> Result<(IAudioClient, String, bool), String> {
     match fonte {
         FonteDeSom::Aplicativo { pid } => {
             let nome = nome_do_processo(pid).unwrap_or_else(|| format!("processo {pid}"));
             let cliente =
                 ativar_loopback_de_processo(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
                     .map_err(|e| format!("não deu para pegar o som de {nome}: {e}"))?;
-            Ok((cliente, format!("só {nome}")))
+            Ok((cliente, nome, false))
         }
         FonteDeSom::PcInteiro => {
             if suporta_som_de_aplicativo()
@@ -391,11 +394,11 @@ fn abrir_captura(fonte: FonteDeSom) -> Result<(IAudioClient, String), String> {
                     PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
                 )
             {
-                return Ok((cliente, "PC inteiro (menos o Stream)".into()));
+                return Ok((cliente, String::new(), false));
             }
             let cliente = cliente_da_saida_padrao()
                 .map_err(|e| format!("não deu para abrir a saída de som: {}", texto(e)))?;
-            Ok((cliente, "PC inteiro (saída de som padrão)".into()))
+            Ok((cliente, String::new(), true))
         }
     }
 }
@@ -410,18 +413,22 @@ pub fn capturar(
     // Primeiro com o Windows convertendo para 48 kHz/16 bits; se recusar, de novo (num cliente
     // novo: um cliente só aceita uma tentativa) sem a conversão, que o loopback de processo
     // dispensa por já entregar no formato pedido.
-    let (cliente, descricao) = abrir_captura(fonte)?;
+    let (cliente, descricao, inclui_o_stream) = abrir_captura(fonte)?;
     let conversao = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let (cliente, captura) = match iniciar_captura(&cliente, &evento, conversao) {
         Ok(captura) => (cliente, captura),
         Err(_) => {
-            let (cliente, _) = abrir_captura(fonte)?;
+            let (cliente, _, _) = abrir_captura(fonte)?;
             let captura = iniciar_captura(&cliente, &evento, 0)
                 .map_err(|e| format!("o Windows recusou o formato do som: {e}"))?;
             (cliente, captura)
         }
     };
-    travar(&controle.estado).descricao = descricao;
+    {
+        let mut estado = travar(&controle.estado);
+        estado.descricao = descricao;
+        estado.inclui_o_stream = inclui_o_stream;
+    }
 
     let mut amostras: Vec<f32> = Vec::new();
     let resultado = loop {

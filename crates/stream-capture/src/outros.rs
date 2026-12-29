@@ -3,8 +3,8 @@
 use std::marker::PhantomData;
 
 use crate::{
-    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
-    Opcoes, Quadro,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Icone,
+    JanelaNaCaptura, Opcoes, Quadro,
 };
 
 /// Sem captura neste sistema, nunca é criado.
@@ -18,6 +18,10 @@ pub fn suportado() -> bool {
 
 pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
     Err(ErroCaptura::NaoSuportado)
+}
+
+pub fn icone(_janela: isize) -> Option<Icone> {
+    None
 }
 
 pub fn esconder_da_captura(

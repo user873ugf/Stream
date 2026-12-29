@@ -25,7 +25,7 @@ fn main() {
         .unwrap_or(3);
     let fontes = stream_capture::listar_fontes().expect("listar fontes");
     for f in &fontes {
-        println!("{:?}: {} ({})", f.id, f.nome, f.detalhe);
+        println!("{:?}: {} ({})", f.id, f.aplicativo, f.titulo);
     }
     let fonte = fontes.first().expect("alguma fonte");
     let quadros = Arc::new(AtomicU64::new(0));

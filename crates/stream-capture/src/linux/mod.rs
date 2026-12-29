@@ -14,6 +14,7 @@
 //! Este módulo não usa `unsafe`: o GStreamer, o x11rb e o portal (D-Bus) têm interfaces seguras.
 
 mod portal;
+mod programas;
 mod x11;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -27,8 +28,8 @@ use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
 use crate::{
-    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, JanelaNaCaptura,
-    Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
+    AoChegarQuadro, AreaDaTela, Borda, ConsumidorGpu, ErroCaptura, Fonte, FonteId, Icone,
+    JanelaNaCaptura, Opcoes, Quadro, bgra_para_rgba, tamanho_reduzido,
 };
 
 /// Identificador da fonte única do Wayland (quem escolhe é o sistema).
@@ -81,11 +82,12 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
                 "falta o plugin do PipeWire para o GStreamer (pacote gstreamer1.0-pipewire)".into(),
             ));
         }
-        return Ok(vec![Fonte {
-            id: FonteId::Monitor(FONTE_DO_PORTAL),
-            nome: "Tela ou janela".into(),
-            detalhe: "o sistema pergunta o que compartilhar".into(),
-        }]);
+        return Ok(vec![Fonte::monitor(
+            FONTE_DO_PORTAL,
+            String::new(),
+            None,
+            true,
+        )]);
     }
     if std::env::var_os("DISPLAY").is_none() {
         return Err(ErroCaptura::NaoSuportado);
@@ -96,6 +98,13 @@ pub fn listar_fontes() -> Result<Vec<Fonte>, ErroCaptura> {
         ));
     }
     x11::listar()
+}
+
+pub fn icone(janela: isize) -> Option<Icone> {
+    if wayland() {
+        return None;
+    }
+    x11::icone(janela)
 }
 
 /// No Linux não há como tirar uma janela das capturas de tela.
