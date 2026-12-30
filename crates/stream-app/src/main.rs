@@ -77,6 +77,20 @@ fn anotar_erros() {
     }));
 }
 
+/// O logo, para a barra de tarefas no X11. Nos outros fica vazio, para o eframe não pôr o ícone do
+/// egui: no Windows quem põe o logo é o `App`; no macOS vem do pacote, e no Wayland, do
+/// `stream.desktop`.
+fn icone_da_janela() -> egui::IconData {
+    #[cfg(target_os = "linux")]
+    return egui::IconData {
+        rgba: marca::logo(128, 0.0),
+        width: 128,
+        height: 128,
+    };
+    #[cfg(not(target_os = "linux"))]
+    egui::IconData::default()
+}
+
 fn main() -> eframe::Result {
     anotar_erros();
     // Um tema ilegível nunca tranca a pessoa: com este argumento (ou Ctrl+Shift+T) o app abre
@@ -85,8 +99,7 @@ fn main() -> eframe::Result {
     let janela = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id("stream")
-        // Vazio, para o eframe não pôr o ícone do egui: quem cuida do ícone é o `App`.
-        .with_icon(egui::IconData::default())
+        .with_icon(icone_da_janela())
         .with_inner_size(TAMANHO_INICIAL_DA_JANELA)
         .with_min_inner_size(TAMANHO_MINIMO_DA_JANELA)
         // Os overlays são transparentes, e o egui decide isso pela janela principal. Ela mesma é

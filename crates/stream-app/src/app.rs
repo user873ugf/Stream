@@ -18,8 +18,6 @@ use crate::cor_da_barra::CorDaBarra;
 use crate::editor::{Editor, Saida};
 use crate::icone_da_barra::{Estado, IconeDaBarra, Ordem, ha_onde_mostrar};
 use crate::marca::Cor;
-#[cfg(any(windows, target_os = "linux"))]
-use crate::marca::{Miolo, marca};
 use crate::overlays::Overlays;
 use crate::perfil::{CorDoIcone, Perfil};
 use crate::pip;
@@ -84,8 +82,6 @@ pub struct App {
     overlays: Overlays,
     icone: Option<IconeDaBarra>,
     cor_da_barra: CorDaBarra,
-    /// Cor do ícone que a janela já tem.
-    icone_da_janela: Option<Cor>,
     /// Já tentou criar o ícone nesta transmissão.
     icone_tentado: bool,
     /// O sistema tem onde mostrar o ícone (conferido ao começar a transmissão).
@@ -115,6 +111,11 @@ impl App {
         let (janela, wayland) = janela_nativa(cc);
         #[cfg(target_os = "linux")]
         so_erros_da_janela(cc);
+        // É o que a barra de tarefas mostra com o app aberto.
+        #[cfg(windows)]
+        if let Some(janela) = janela {
+            stream_capture::definir_icone_da_janela(janela, |lado| crate::marca::logo(lado, 0.0));
+        }
         Self {
             tema: TemaEmUso::novo(tema),
             tema_de_socorro: tema_padrao,
@@ -129,7 +130,6 @@ impl App {
             overlays: Overlays::novo(ctx, wayland),
             icone: None,
             cor_da_barra: CorDaBarra::nova(ctx),
-            icone_da_janela: None,
             icone_tentado: false,
             tem_onde_mostrar: false,
             fechando: false,
@@ -177,41 +177,13 @@ impl App {
         self.tema_de_socorro = false;
     }
 
+    /// Do ícone perto do relógio.
     fn cor_do_icone(&self) -> Cor {
         match self.perfil.borrow().configuracoes.cor_do_icone {
             CorDoIcone::Automatica => self.cor_da_barra.do_icone(),
             CorDoIcone::Branca => Cor::Branca,
             CorDoIcone::Preta => Cor::Preta,
         }
-    }
-
-    /// Põe na janela o ícone que a barra de tarefas mostra, na cor que aparece bem nela.
-    fn cuidar_do_icone_da_janela(&mut self, ctx: &egui::Context) {
-        let cor = self.cor_do_icone();
-        if self.icone_da_janela == Some(cor) {
-            return;
-        }
-        self.icone_da_janela = Some(cor);
-        #[cfg(windows)]
-        {
-            let _ = ctx;
-            if let Some(janela) = self.janela {
-                stream_capture::definir_icone_da_janela(janela, |lado| {
-                    marca(lado, cor, Miolo::Capsula)
-                });
-            }
-        }
-        // No Wayland o ícone vem do `stream.desktop`; no macOS, do pacote do app.
-        #[cfg(target_os = "linux")]
-        ctx.send_viewport_cmd(ViewportCommand::Icon(Some(std::sync::Arc::new(
-            egui::IconData {
-                rgba: marca(128, cor, Miolo::Capsula),
-                width: 128,
-                height: 128,
-            },
-        ))));
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let _ = ctx;
     }
 
     fn cuidar_do_icone(&mut self, ctx: &egui::Context) {
@@ -603,7 +575,6 @@ impl eframe::App for App {
         self.motor.cuidar(visivel && na_tela);
         self.assistir.cuidar(ctx);
         self.contar_novidades();
-        self.cuidar_do_icone_da_janela(ctx);
         self.cuidar_do_icone(ctx);
         self.cuidar_do_fechar(ctx);
         let visual = self.tema.visual(Tela::Broadcast);

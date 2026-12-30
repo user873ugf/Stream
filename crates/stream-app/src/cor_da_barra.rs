@@ -1,11 +1,11 @@
-//! Descobre se a barra de tarefas do sistema é clara ou escura e percebe quando ela muda, para o
-//! ícone nunca sumir nela.
+//! Descobre se a barra do sistema é clara ou escura e percebe quando ela muda, para o ícone perto
+//! do relógio nunca sumir nela.
 //!
 //! - Windows: o "modo padrão do Windows", que pinta a barra e é separado do modo dos aplicativos.
 //!   Com a cor de destaque na barra o Windows continua no modo escuro e escreve em branco.
 //! - Linux: a preferência de cores do portal do sistema. Sem preferência, conta como escura: é
 //!   como vêm a Waybar e a barra do GNOME.
-//! - macOS: não precisa. O próprio sistema pinta o ícone da barra de menus e escolhe o do Dock.
+//! - macOS: não precisa. O próprio sistema pinta o ícone da barra de menus.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

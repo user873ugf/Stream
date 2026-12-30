@@ -198,7 +198,7 @@ pub struct Configuracoes {
     pub esconder_da_captura: bool,
     /// Deixar o Windows desenhar a borda amarela em volta do que está sendo transmitido.
     pub mostrar_borda: bool,
-    /// Cor do ícone na barra de tarefas e perto do relógio.
+    /// Cor do ícone perto do relógio.
     pub cor_do_icone: CorDoIcone,
 }
 

@@ -1,9 +1,9 @@
 //! Os dois desenhos do Stream, calculados, e não guardados como imagem, para saírem nítidos em
 //! qualquer tamanho:
 //!
-//! - a marca (`marca`), duas curvas abertas em volta de uma cápsula, para as barras do sistema: uma
-//!   cor só, a que a barra pedir. Medidas do desenho original, de 512 × 512;
-//! - o logo (`logo`), dois retângulos que se cruzam, para o programa em si.
+//! - a marca (`marca`), duas curvas abertas em volta de uma cápsula, para o ícone perto do
+//!   relógio: uma cor só, a que a barra pedir. Medidas do desenho original, de 512 × 512;
+//! - o logo (`logo`), dois retângulos que se cruzam, para o programa em si, também na barra de tarefas.
 //!
 //! Os arquivos dos instaladores saem daqui:
 //! `cargo run -p stream-app --example gerar_icones`.
@@ -88,7 +88,7 @@ pub fn marca(lado: u32, cor: Cor, miolo: Miolo) -> Vec<u8> {
 
 /// Medidas do logo, no desenho original de 1024 × 1024: dois retângulos iguais, de cantos redondos,
 /// cheios onde um cobre o outro.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Lá o logo vem do pacote.
 mod medidas_do_logo {
     pub const DESENHO: f32 = 1024.0;
     pub const CENTROS: [(f32, f32); 2] = [(639.0, 444.0), (385.0, 579.0)];
@@ -100,7 +100,7 @@ mod medidas_do_logo {
 
 /// Como `caixa`, com os cantos de cima à direita e de baixo à esquerda um pouco mais retos, como
 /// no desenho do logo (`curva` 2 é um círculo; menos que isso, mais reto).
-#[allow(dead_code)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Lá o logo vem do pacote.
 fn caixa_do_logo(x: f32, y: f32, encolher: f32, curva: f32) -> f32 {
     use medidas_do_logo::{MEIA_ALTURA, MEIA_LARGURA, RAIO};
     let raio = RAIO - encolher;
@@ -112,7 +112,7 @@ fn caixa_do_logo(x: f32, y: f32, encolher: f32, curva: f32) -> f32 {
 }
 
 /// Distância até a borda do logo; negativa por dentro.
-#[allow(dead_code)]
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Lá o logo vem do pacote.
 fn distancia_do_logo(x: f32, y: f32, traco: f32) -> f32 {
     let [(a, anel_a), (b, anel_b)] = medidas_do_logo::CENTROS.map(|(cx, cy)| {
         let (x, y) = (x - cx, y - cy);
@@ -122,9 +122,9 @@ fn distancia_do_logo(x: f32, y: f32, traco: f32) -> f32 {
     anel_a.min(anel_b).min(a.max(b))
 }
 
-/// O logo do programa: branco num quadrado preto de cantos redondos. É o ícone do executável, dos
-/// atalhos e dos instaladores. `margem` é a parte do lado que fica vazia em cada borda.
-#[allow(dead_code)] // Só o exemplo `gerar_icones` usa.
+/// O logo do programa: branco num quadrado preto de cantos redondos. É o ícone do executável, da
+/// barra de tarefas, dos atalhos e dos instaladores. `margem` é a parte do lado que fica vazia em cada borda.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // Lá o logo vem do pacote.
 pub fn logo(lado: u32, margem: f32) -> Vec<u8> {
     let total = lado as f32;
     let placa = total * (1.0 - 2.0 * margem);
