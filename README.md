@@ -58,8 +58,8 @@ Durante a transmissão:
 - **Desenhar**: abre a barra com ponteiro, lápis, marca-texto, linha, seta, retângulo, círculo, texto e
   borracha. A interação das pessoas começa **bloqueada**; ao ligar, escolha no nome de cada pessoa se ela só
   assiste, aponta ou desenha. Os traços são desenhados por cima da imagem em cada PC, só dentro do Stream.
-- **Cor do ícone**: na barra de tarefas e perto do relógio, o ícone fica branco ou preto conforme a barra do sistema
-  e troca na hora. Se a sua barra tiver outra cor, escolha em Configurações → Aparência. No Mac, o sistema cuida disso.
+- **Cor do ícone**: o ícone perto do relógio fica branco ou preto conforme a barra do sistema e troca na hora.
+  Se a sua barra tiver outra cor, escolha em Configurações → Aparência. No Mac, o sistema cuida disso.
 - **Ícone perto do relógio**: aparece enquanto você transmite, com Pausar, Encerrar e Abrir o Stream. Se fechar a
   janela no X, a transmissão continua por ele. Onde não há área de ícones, o Stream pergunta antes de encerrar.
 - Se a janela transmitida fechar, o stream segue aberto e você escolhe outra.
