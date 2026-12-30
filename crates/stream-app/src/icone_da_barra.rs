@@ -9,6 +9,7 @@ use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use crate::marca::{Cor, Miolo, marca};
 use crate::textos::{T, t, tf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,8 @@ pub struct Estado {
     pub pessoas: usize,
     /// `None`: a pessoa não usa overlays.
     pub overlays: Option<bool>,
+    /// A que aparece bem na barra. No macOS não vale: o sistema pinta o ícone.
+    pub cor: Cor,
 }
 
 pub struct IconeDaBarra {
@@ -39,67 +42,25 @@ pub struct IconeDaBarra {
     ordens: Receiver<Ordem>,
 }
 
-const LADO: usize = 32;
-
-/// Uma tela com um ponto vermelho (ao vivo) ou duas barras laranja (pausada).
-fn desenho(pausada: bool) -> Vec<u8> {
-    let cobre = |x: f32, y: f32| -> Option<[u8; 3]> {
-        // Distância até a borda de um retângulo de cantos redondos.
-        let caixa = |cx: f32, cy: f32, lx: f32, ly: f32, raio: f32| {
-            let (dx, dy) = ((x - cx).abs() - lx + raio, (y - cy).abs() - ly + raio);
-            dx.max(dy).min(0.0) + dx.max(0.0).hypot(dy.max(0.0)) - raio
-        };
-        if pausada {
-            if caixa(12.5, 14.0, 2.0, 5.0, 1.0) < 0.0 || caixa(19.5, 14.0, 2.0, 5.0, 1.0) < 0.0 {
-                return Some([0xff, 0xb3, 0x40]);
-            }
-        } else if (x - 16.0).hypot(y - 14.0) < 5.0 {
-            return Some([0xff, 0x5a, 0x4d]);
-        }
-        let tela = caixa(16.0, 14.0, 14.0, 10.5, 4.0);
-        if tela < 0.0 {
-            // Contorno claro e miolo escuro: aparece em barras claras e escuras.
-            return Some(if tela > -2.5 {
-                [0xf2, 0xf2, 0xf4]
-            } else {
-                [0x1c, 0x1c, 0x1e]
-            });
-        }
-        (caixa(16.0, 28.0, 7.0, 1.5, 1.5) < 0.0).then_some([0xf2, 0xf2, 0xf4])
-    };
-    let mut rgba = Vec::with_capacity(LADO * LADO * 4);
-    for y in 0..LADO {
-        for x in 0..LADO {
-            // Quatro amostras por lado do pixel, para a borda sair lisa.
-            let mut soma = [0_u32; 4];
-            for i in 0..16 {
-                let ponto = |v: usize, i: usize| v as f32 + (i as f32 + 0.5) / 4.0;
-                if let Some(cor) = cobre(ponto(x, i % 4), ponto(y, i / 4)) {
-                    for (s, c) in soma.iter_mut().zip(cor) {
-                        *s += u32::from(c);
-                    }
-                    soma[3] += 1;
-                }
-            }
-            let n = soma[3].max(1);
-            rgba.extend([
-                (soma[0] / n) as u8,
-                (soma[1] / n) as u8,
-                (soma[2] / n) as u8,
-                (soma[3] * 255 / 16) as u8,
-            ]);
-        }
-    }
-    rgba
+/// O Windows mostra a imagem como ela vem: tem que ser do tamanho certo. As outras barras reduzem.
+fn lado() -> u32 {
+    stream_capture::lado_do_icone_pequeno().unwrap_or(64)
 }
 
-fn icone(pausada: bool) -> Option<Icon> {
-    Icon::from_rgba(desenho(pausada), LADO as u32, LADO as u32).ok()
+/// A marca do Stream; na pausa, com duas barras no meio.
+fn icone(pausada: bool, cor: Cor) -> Option<Icon> {
+    let miolo = if pausada {
+        Miolo::Pausa
+    } else {
+        Miolo::Capsula
+    };
+    let lado = lado();
+    Icon::from_rgba(marca(lado, cor, miolo), lado, lado).ok()
 }
 
 impl IconeDaBarra {
     /// Cria o ícone. No macOS tem que ser na thread principal, que é onde o app roda.
-    pub fn novo(ctx: &egui::Context) -> Option<Self> {
+    pub fn novo(ctx: &egui::Context, cor: Cor) -> Option<Self> {
         let menu = Menu::new();
         let item = |ligado| MenuItem::new("", ligado, None);
         let (estado, pausar, encerrar, overlays, abrir) =
@@ -135,13 +96,15 @@ impl IconeDaBarra {
                 ctx_2.request_repaint();
             }
         }));
-        let tray = TrayIconBuilder::new()
+        let construtor = TrayIconBuilder::new()
             .with_id("stream")
             .with_title("Stream")
             .with_menu(Box::new(menu))
-            .with_icon(icone(false)?)
-            .build()
-            .ok()?;
+            .with_icon(icone(false, cor)?);
+        // Modelo: o macOS pinta o ícone conforme a barra de menus.
+        #[cfg(target_os = "macos")]
+        let construtor = construtor.with_icon_templated(icone(false, cor)?);
+        let tray = construtor.build().ok()?;
         // No macOS o título apareceria escrito ao lado do ícone.
         if cfg!(target_os = "macos") {
             tray.set_title(None::<&str>);
@@ -162,14 +125,14 @@ impl IconeDaBarra {
         self.ordens.try_iter().collect()
     }
 
-    /// Atualiza os textos e a cor, só quando algo mudou.
+    /// Atualiza os textos e o desenho, só quando algo mudou.
     pub fn mostrar(&mut self, estado: Estado) {
         // O texto entra na conta para acompanhar a troca de idioma.
         let chave = Some((estado, t(T::AoVivo)));
         if self.mostrado == chave {
             return;
         }
-        let pausada_antes = self.mostrado.map(|(e, _)| e.pausada);
+        let desenho_antes = self.mostrado.map(|(e, _)| (e.pausada, e.cor));
         self.mostrado = chave;
         let situacao = t(if estado.pausada {
             T::Pausada
@@ -197,8 +160,12 @@ impl IconeDaBarra {
             T::EsconderOverlays
         }));
         self.abrir.set_text(t(T::AbrirOStream));
-        if pausada_antes != Some(estado.pausada) {
-            let _ = self.tray.set_icon(icone(estado.pausada));
+        if desenho_antes != Some((estado.pausada, estado.cor)) {
+            let novo = icone(estado.pausada, estado.cor);
+            #[cfg(target_os = "macos")]
+            let _ = self.tray.set_icon_templated(novo);
+            #[cfg(not(target_os = "macos"))]
+            let _ = self.tray.set_icon(novo);
         }
     }
 }
@@ -232,12 +199,10 @@ mod testes {
     use super::*;
 
     #[test]
-    fn o_icone_muda_de_cor_na_pausa() {
-        let (vivo, pausado) = (desenho(false), desenho(true));
-        assert_eq!(vivo.len(), LADO * LADO * 4);
-        assert_ne!(vivo, pausado);
-        // Canto transparente e borda clara.
-        assert_eq!(vivo[3], 0);
-        assert!(icone(true).is_some());
+    fn existe_nas_duas_cores_e_na_pausa() {
+        for cor in [Cor::Branca, Cor::Preta] {
+            assert!(icone(false, cor).is_some());
+            assert!(icone(true, cor).is_some());
+        }
     }
 }

@@ -104,6 +104,8 @@ chaves! {
     Cor
     CorDoBrilho
     CorDoFundo
+    CorDoIcone
+    CorDoIconeExplica
     CorDoTexto
     Degrade
     DepoisDoTexto
@@ -220,12 +222,14 @@ chaves! {
     GrupoJanelas
     GrupoMinimizadas
     GrupoTelas
+    IconeBranco
     IconeCheio
     IconeDoisTons
     IconeENome
     IconeFino
     IconeGrosso
     IconeLinha
+    IconePreto
     Identidade
     IdentidadeExplica
     Imagem

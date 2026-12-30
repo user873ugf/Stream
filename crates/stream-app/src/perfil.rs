@@ -158,6 +158,16 @@ impl Default for Overlays {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorDoIcone {
+    /// Acompanha a barra do sistema.
+    #[default]
+    Automatica,
+    Branca,
+    Preta,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Configuracoes {
@@ -188,6 +198,8 @@ pub struct Configuracoes {
     pub esconder_da_captura: bool,
     /// Deixar o Windows desenhar a borda amarela em volta do que está sendo transmitido.
     pub mostrar_borda: bool,
+    /// Cor do ícone na barra de tarefas e perto do relógio.
+    pub cor_do_icone: CorDoIcone,
 }
 
 impl Default for Configuracoes {
@@ -213,6 +225,7 @@ impl Default for Configuracoes {
             volume_ao_assistir: 100,
             esconder_da_captura: true,
             mostrar_borda: true,
+            cor_do_icone: CorDoIcone::default(),
         }
     }
 }

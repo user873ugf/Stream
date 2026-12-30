@@ -21,6 +21,19 @@ cp "$executavel" "$app/Contents/MacOS/stream"
 chmod +x "$app/Contents/MacOS/stream"
 sed "s/VERSAO/$versao/g" "$aqui/Info.plist" > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
+cp "$aqui/Stream.icns" "$app/Contents/Resources/Stream.icns"
+# Com o Stream.icon (Xcode 26 ou mais novo), o macOS 26 cria as versões colorida e transparente do
+# logo conforme a aparência escolhida para o Dock. Sem ele, vale o Stream.icns em qualquer uma.
+icones="$trabalho/icones"
+mkdir -p "$icones"
+if xcrun actool "$aqui/Stream.icon" --compile "$icones" --app-icon Stream \
+  --platform macosx --target-device mac --minimum-deployment-target 13.0 \
+  --output-partial-info-plist "$trabalho/icones.plist" --errors --warnings \
+  && [ -f "$icones/Assets.car" ]; then
+  cp "$icones/Assets.car" "$app/Contents/Resources/Assets.car"
+else
+  echo "Aviso: sem o ícone que muda com o tema (precisa do Xcode 26). Usando só o Stream.icns."
+fi
 plutil -lint "$app/Contents/Info.plist"
 
 codesign --force --deep --sign - "$app"

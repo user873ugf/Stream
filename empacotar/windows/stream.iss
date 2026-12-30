@@ -29,6 +29,7 @@ OutputBaseFilename=Stream-{#Versao}-instalador
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\crates\stream-app\icones\stream.ico
 UninstallDisplayIcon={app}\stream.exe
 CloseApplications=yes
 

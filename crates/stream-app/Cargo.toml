@@ -54,6 +54,12 @@ security-framework = "3"
 
 [target.'cfg(windows)'.dependencies]
 windows-dpapi = "0.2"
+# Lê se a barra de tarefas é clara ou escura.
+windows-registry = "0.6"
+
+[target."cfg(windows)".build-dependencies]
+# Põe o ícone no stream.exe.
+winresource = "0.1"
 
 [lints]
 workspace = true

@@ -58,6 +58,8 @@ Durante a transmissão:
 - **Desenhar**: abre a barra com ponteiro, lápis, marca-texto, linha, seta, retângulo, círculo, texto e
   borracha. A interação das pessoas começa **bloqueada**; ao ligar, escolha no nome de cada pessoa se ela só
   assiste, aponta ou desenha. Os traços são desenhados por cima da imagem em cada PC, só dentro do Stream.
+- **Cor do ícone**: na barra de tarefas e perto do relógio, o ícone fica branco ou preto conforme a barra do sistema
+  e troca na hora. Se a sua barra tiver outra cor, escolha em Configurações → Aparência. No Mac, o sistema cuida disso.
 - **Ícone perto do relógio**: aparece enquanto você transmite, com Pausar, Encerrar e Abrir o Stream. Se fechar a
   janela no X, a transmissão continua por ele. Onde não há área de ícones, o Stream pergunta antes de encerrar.
 - Se a janela transmitida fechar, o stream segue aberto e você escolhe outra.
@@ -238,6 +240,8 @@ sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.
 - **X11**: a lista mostra os monitores e as janelas, como no Windows.
 - **Wayland**: a lista tem uma opção só, "Escolher tela ou janela"; ao transmitir, o próprio sistema pergunta o
   que compartilhar. Precisa do portal do seu ambiente (por exemplo `xdg-desktop-portal-hyprland` ou `-wlr`).
+- **Ícone na barra de tarefas**: no Wayland, rode `empacotar/linux/instalar.sh target/release/stream`. Ele instala o
+  programa, a entrada no menu e o ícone só para o seu usuário; sem a entrada no menu, a barra não acha o ícone.
 - **Ícone perto do relógio**: na Waybar, inclua o módulo `tray` na configuração. No GNOME é preciso uma extensão.
 - **Overlays**: funcionam no X11 e, no Wayland, onde há `layer-shell` (Hyprland, Sway, KDE). No GNOME não. O
   atalho Ctrl+Shift+O pode não funcionar no Wayland; o menu do ícone também esconde os overlays.

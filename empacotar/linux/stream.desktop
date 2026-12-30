@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stream
+Comment=Transmita a tela para seus amigos
+Exec=stream
+Icon=stream
+Terminal=false
+Categories=Network;AudioVideo;
+StartupWMClass=stream
+StartupNotify=true

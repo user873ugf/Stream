@@ -54,11 +54,12 @@ use ::windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInte
 use ::windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use ::windows::Win32::UI::Shell::ExtractIconExW;
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, FindWindowExW, GCLP_HICON, GWL_EXSTYLE, GetClassLongPtrW,
-    GetClassNameW, GetIconInfo, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HICON, ICON_BIG, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
-    MONITORINFOF_PRIMARY, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowDisplayAffinity,
-    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_GETICON, WS_EX_TOOLWINDOW,
+    CreateIcon, DestroyIcon, EnumWindows, FindWindowExW, GCLP_HICON, GWL_EXSTYLE, GetClassLongPtrW,
+    GetClassNameW, GetIconInfo, GetSystemMetrics, GetWindowLongW, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HICON, ICON_BIG, ICON_SMALL, ICONINFO, IsIconic,
+    IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG,
+    SYSTEM_METRICS_INDEX, SendMessageTimeoutW, SendMessageW, SetWindowDisplayAffinity,
+    WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WM_GETICON, WM_SETICON, WS_EX_TOOLWINDOW,
 };
 use ::windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use stream_core::nome_amigavel;
@@ -137,6 +138,71 @@ pub fn esconder_janelas_com_titulo(titulo: &str) {
         }
         anterior = Some(janela);
     }
+}
+
+pub fn lado_do_icone_pequeno() -> u32 {
+    lado_do_icone(SM_CXSMICON)
+}
+
+fn lado_do_icone(medida: SYSTEM_METRICS_INDEX) -> u32 {
+    // SAFETY: só lê uma medida do sistema.
+    let lado = unsafe { GetSystemMetrics(medida) };
+    u32::try_from(lado).unwrap_or(0).clamp(16, 256)
+}
+
+pub fn definir_icone_da_janela(janela: isize, desenhar: impl Fn(u32) -> Vec<u8>) {
+    let hwnd = HWND(janela as *mut c_void);
+    // A barra de tarefas usa o grande; o Alt+Tab e a lista de janelas podem usar o pequeno.
+    for (qual, medida) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+        let lado = lado_do_icone(medida);
+        let Some(icone) = criar_icone(lado, desenhar(lado)) else {
+            continue;
+        };
+        // SAFETY: a janela é do próprio app e desta thread, e o ícone acabou de ser criado. A
+        // janela passa a usá-lo; ele só é destruído quando outro toma o lugar.
+        let anterior = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(qual as usize)),
+                Some(LPARAM(icone.0 as isize)),
+            )
+        };
+        if anterior.0 != 0 {
+            // SAFETY: só esta função põe ícones na janela, então o anterior foi criado aqui e
+            // ninguém mais o usa.
+            let _ = unsafe { DestroyIcon(HICON(anterior.0 as *mut c_void)) };
+        }
+    }
+}
+
+/// Um ícone quadrado a partir de RGBA.
+fn criar_icone(lado: u32, mut pixels: Vec<u8>) -> Option<HICON> {
+    let total = lado as usize * lado as usize;
+    if pixels.len() != total * 4 {
+        return None;
+    }
+    // O Windows quer BGRA.
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    // Com 32 bits por pixel vale a transparência da cor; a máscara, de 1 bit por pixel e linhas
+    // de 16 em 16 bits, fica zerada.
+    let mascara = vec![0_u8; (lado as usize).div_ceil(16) * 2 * lado as usize];
+    // SAFETY: os dois blocos têm o tamanho que as medidas pedem e vivem durante a chamada, que
+    // copia os dados.
+    unsafe {
+        CreateIcon(
+            None,
+            lado as i32,
+            lado as i32,
+            1,
+            32,
+            mascara.as_ptr(),
+            pixels.as_ptr(),
+        )
+    }
+    .ok()
 }
 
 /// Windows 10 versão 2004 (build 19041) ou mais novo: o contrato de API universal 10 chegou nele.
